@@ -1,2 +1,7 @@
 codebase_export.ps1
 output.txt
+
+# OS / editor / local tool state
+.DS_Store
+.codesight/
+.continue/

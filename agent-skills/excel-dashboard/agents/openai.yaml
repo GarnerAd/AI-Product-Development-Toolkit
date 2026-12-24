@@ -1,0 +1,7 @@
+interface:
+  display_name: "Excel dashboard builder"
+  short_description: "Interview, then build an Excel dashboard from your data file"
+  default_prompt: "Use $excel-dashboard to turn my data file into an Excel dashboard."
+
+policy:
+  allow_implicit_invocation: false
