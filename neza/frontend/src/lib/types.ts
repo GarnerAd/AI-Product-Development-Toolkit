@@ -115,6 +115,8 @@ export interface NewsItem {
   headline: string
   source: string
   ts: number
+  link?: string | null
+  polarity?: number | null
 }
 
 export interface SessionState {
@@ -803,12 +805,38 @@ export interface ResearchNewsItem {
   headline: string | null
   summary: string | null
   url: string | null
+  polarity?: number | null
 }
 
 export interface ResearchNews {
   symbol: string
   news: ResearchNewsItem[]
   error?: string
+}
+
+/** AI (or rule-based fallback) read of a portfolio for the insights panel. */
+export interface PortfolioInsights {
+  key: string
+  text: string
+  source: string   // "llm" | "fallback" | "empty" | "error"
+}
+
+/** One open position's exit contract: entry, stop and target levels. */
+export interface ExitPlanView {
+  symbol: string
+  side: string
+  entry: number
+  stop: number
+  target: number
+  atr: number
+  risk_per_unit: number
+  quantity: number
+  opened_at: string
+  strategy_id: string | null
+  max_hold_days: number
+  partial_done: boolean
+  peak: number | null
+  news_score: number | null
 }
 
 export interface PortfolioManagerOverview {
@@ -910,4 +938,23 @@ export interface TradePnlResult {
   summary: TradePnlSummary
   closed: TradePnlRow[]
   open: OpenTradeRow[]
+}
+
+/** One option contract on the chain, parsed from its OCC symbol. */
+export interface OptionContractView {
+  symbol: string
+  strike: number
+  bid: number | null
+  ask: number | null
+  last: number | null
+  bid_size: number | null
+  ask_size: number | null
+  volume: number | null
+  mid: number | null
+}
+
+/** Chain for one underlying, keyed by expiry date → right → contracts. */
+export interface OptionsChainResponse {
+  underlying: string
+  chain: Record<string, { call: OptionContractView[]; put: OptionContractView[] }>
 }

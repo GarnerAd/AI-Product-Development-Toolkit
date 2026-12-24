@@ -1,0 +1,1 @@
+"""Technical indicators (pandas/numpy, offline-testable)."""

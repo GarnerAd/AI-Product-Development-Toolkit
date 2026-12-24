@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../lib/api'
 import { fmtNum, fmtPct, signOf, type Sign } from '../lib/format'
 import { cv } from '../lib/theme'
-import type { AllocationSlice, BacktestResponse, PortfolioListItem, PortfolioManagerOverview, PortfolioTransactionView, TaxLotView, LiveAttribution, LiveRisk, TradePnlResult } from '../lib/types'
+import type { AllocationSlice, BacktestResponse, BrokerPositionView, ExitPlanView, PortfolioListItem, PortfolioManagerOverview, PortfolioTransactionView, TaxLotView, LiveAttribution, LiveRisk, TickerChip, TradePnlResult } from '../lib/types'
 import EquityChart from '../components/EquityChart'
+import PositionChart from './Port/PositionChart'
 import RealAttribution from './Port/RealAttribution'
 import RiskVaR from './Port/RiskVaR'
 import Stress from './Port/Stress'
@@ -16,6 +17,12 @@ const TABS = [
 type Tab = (typeof TABS)[number]
 
 const COLOR: Record<Sign, string> = { pos: 'text-pos', neg: 'text-neg', flat: 'text-dim' }
+
+// The @broker book is materialised on demand, so polling is what makes the
+// screen live: each tick re-reads the account and re-prices every position
+// against the streamed quotes. Manual portfolios are static between operator
+// edits and are only fetched on demand.
+const LIVE_POLL_MS = 10_000
 
 function Kpi({ label, value, sub, sign }: { label: string; value: string; sub?: string; sign?: Sign }) {
   return (
@@ -57,7 +64,7 @@ function Donut({ slices, center }: { slices: AllocationSlice[]; center: string }
   )
 }
 
-export default function Port() {
+export default function Port({ livePositions, chips }: { livePositions?: BrokerPositionView[]; chips?: TickerChip[] }) {
   const [list, setList] = useState<PortfolioListItem[]>([])
   const [key, setKey] = useState('@broker')
   const [data, setData] = useState<PortfolioManagerOverview | null>(null)
@@ -67,6 +74,12 @@ export default function Port() {
   const [range, setRange] = useState<number | null>(null)
   const [bt, setBt] = useState<BacktestResponse | null>(null)
   const [pnl, setPnl] = useState<TradePnlResult | null>(null)
+  // AI insights panel: text + where it came from (model, rule-based, empty).
+  const [insight, setInsight] = useState<{ text: string; source: string } | null>(null)
+  const [insightBusy, setInsightBusy] = useState(false)
+  // Exit plans (stop/target per position) for the level overlay on the chart.
+  const [plans, setPlans] = useState<ExitPlanView[]>([])
+  const [picked, setPicked] = useState<string | null>(null)
 
   const backtestBook = () => {
     setBt(null)
@@ -81,15 +94,35 @@ export default function Port() {
       .catch((e) => setError(String(e)))
   }
 
+  const loadInsights = () => {
+    setInsightBusy(true)
+    api.portfolioInsights(key)
+      .then((r) => setInsight({ text: r.text, source: r.source }))
+      .catch((e) => setInsight({ text: String(e), source: 'error' }))
+      .finally(() => setInsightBusy(false))
+  }
+
   const loadList = () => api.portfolioList().then((r) => setList(r.portfolios)).catch(() => {})
-  const load = (k: string) => {
+  const load = useCallback((k: string) => {
     api.portfolioManagerOverview(k).then(setData).catch((e) => setError(String(e)))
     // Per-trade P&L is its own replay; a failure here must not blank the rest of the screen.
     api.portfolioTradePnl(k).then(setPnl).catch(() => setPnl(null))
-  }
+    // Exit plans move with the PositionManager (stops ratchet), so they poll
+    // alongside the book; a failure must not blank the positions table.
+    api.exitPlans().then((r) => setPlans(r.plans)).catch(() => {})
+  }, [])
 
   useEffect(() => { loadList() }, [])
-  useEffect(() => { setError(null); setData(null); setPnl(null); load(key) }, [key])
+  useEffect(() => { setError(null); setData(null); setPnl(null); load(key) }, [key, load])
+
+  // Live refresh: the broker book moves on its own, so re-read it every tick.
+  // Manual portfolios never change without the operator, and the effect above
+  // already fetched them once per selection.
+  useEffect(() => {
+    if (key !== '@broker') return
+    const timer = window.setInterval(() => load(key), LIVE_POLL_MS)
+    return () => window.clearInterval(timer)
+  }, [key, load])
 
   const slices = useMemo<AllocationSlice[]>(() => {
     if (!data) return []
@@ -121,6 +154,23 @@ export default function Port() {
   const manual = key !== '@broker'
   const positions = data?.positions ?? []
   const unpriced = positions.filter((p) => !(p.last_price > 0)).length
+  // Broker positions drop the slash for crypto ("DOGEUSD") while the plan
+  // keeps the pair; compare on the bare form.
+  const bare = (s: string) => s.replace('/', '').toUpperCase()
+  const pickedPos = picked ? positions.find((p) => p.symbol === picked) ?? null : null
+  const pickedPlan = picked ? plans.find((pl) => bare(pl.symbol) === bare(picked)) ?? null : null
+  // Live price for the chart: the streamed quote (chips, ~1s) first, then the
+  // broker book from the WebSocket (~5s), then the 10s overview poll.
+  const livePrice = useMemo(() => {
+    if (!picked) return null
+    const b = bare(picked)
+    const chip = chips?.find((c) => bare(c.symbol) === b)
+    if (chip && chip.price > 0) return chip.price
+    const live = livePositions?.find((p) => bare(p.symbol) === b)
+    if (live && live.last_price > 0) return live.last_price
+    return pickedPos?.last_price ?? null
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [picked, chips, livePositions, pickedPos])
 
   const [lots, setLots] = useState<TaxLotView[]>([])
   const [txs, setTxs] = useState<PortfolioTransactionView[]>([])
@@ -192,8 +242,15 @@ export default function Port() {
         <span className="text-dim">As of {data ? data.as_of.slice(11, 19) : '—'}</span>
         <div className="ml-auto flex items-center gap-2">
           <button className="border border-edge px-2 text-dim hover:text-fg" title="Backtest the largest holding via the StrategyAgent gate" onClick={backtestBook}>Backtest this book</button>
-          <button className="border border-live px-2 text-live" title="AI insights — Phase 16">AI insights</button>
-          <button onClick={() => { setError(null); load(key) }} className="border border-edge px-2 text-dim hover:text-fg">refresh</button>
+          <button
+            onClick={loadInsights}
+            disabled={insightBusy}
+            className="border border-live px-2 text-live disabled:opacity-50"
+            title="AI read of the book: exposure, P&L and the nearest exit level"
+          >
+            {insightBusy ? 'thinking…' : 'AI insights'}
+          </button>
+          <button onClick={() => { setError(null); load(key); loadLedger() }} className="border border-edge px-2 text-dim hover:text-fg" title="Refetch the book, P&L, levels and ledger">refresh</button>
         </div>
       </div>
 
@@ -208,6 +265,41 @@ export default function Port() {
       {breaches.length > 0 && (
         <div className="border-b border-neg bg-neg/10 px-3 py-1 font-mono text-[10px] text-neg">
           {breaches.length} breach{breaches.length > 1 ? 'es' : ''}: {breaches.map((b) => (b.limit === 'single-name' ? b.symbol : b.sector)).join(', ')}
+        </div>
+      )}
+
+      {/* Backtest panel: the button runs momentum_n on the largest holding. */}
+      {bt && (
+        <div className="border-b border-edge px-3 py-2 font-mono text-[11px]">
+          <div className="mb-1 flex flex-wrap items-center gap-2">
+            <span className="label">Backtest · {bt.strategy} · {bt.symbol}</span>
+            <span className="text-[10px] text-dim">
+              {bt.source} data · {Object.entries(bt.params).map(([k, v]) => `${k}=${Array.isArray(v) ? v.join('/') : v}`).join(' ')}
+            </span>
+            <button onClick={() => setBt(null)} className="ml-auto text-dim hover:text-fg" title="Dismiss">×</button>
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-dim">
+            <span>Sharpe <span className="text-fg">{bt.metrics.sharpe.toFixed(2)}</span></span>
+            <span>Deflated <span className="text-fg">{bt.metrics.deflated_sharpe.toFixed(2)}</span></span>
+            <span>CAGR <span className="text-fg">{fmtPct(bt.metrics.cagr * 100)}</span></span>
+            <span>Trades <span className="text-fg">{bt.metrics.trades}</span></span>
+            <span>Win days <span className="text-fg">{Math.round(bt.metrics.win_rate * 100)}%</span></span>
+            <span>Max DD <span className="text-neg">{fmtPct(bt.metrics.max_drawdown * 100)}</span></span>
+          </div>
+        </div>
+      )}
+
+      {/* AI insights panel */}
+      {insight && (
+        <div className="border-b border-edge px-3 py-2 font-mono text-[11px]">
+          <div className="mb-1 flex items-center gap-2">
+            <span className="label">AI insights</span>
+            <span className="text-[10px] text-dim">
+              {insight.source === 'llm' ? 'model read' : insight.source === 'fallback' ? 'rule-based summary' : insight.source}
+            </span>
+            <button onClick={() => setInsight(null)} className="ml-auto text-dim hover:text-fg" title="Dismiss">×</button>
+          </div>
+          <div className="text-fg">{insight.text}</div>
         </div>
       )}
 
@@ -305,29 +397,43 @@ export default function Port() {
         )}
 
         {tab === 'Positions' && data && !data.empty && (
-          <div className="panel overflow-auto">
-            <table className="w-full font-mono text-xs">
-              <thead><tr className="border-b border-edge text-dim">
-                <th className="px-3 py-2 text-left">Symbol</th><th className="px-3 py-2 text-right">Qty</th>
-                <th className="px-3 py-2 text-right">Avg</th><th className="px-3 py-2 text-right">Last</th>
-                <th className="px-3 py-2 text-right">Value</th><th className="px-3 py-2 text-right">Weight</th>
-                <th className="px-3 py-2 text-right">P&L</th><th className="px-3 py-2 text-left">Sector</th>
-              </tr></thead>
-              <tbody>
-                {data.positions.map((p) => (
-                  <tr key={p.symbol} className="border-b border-edge text-fg">
-                    <td className="px-3 py-1.5">{p.symbol}</td>
-                    <td className="px-3 py-1.5 text-right">{p.quantity}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtNum(p.avg_price, 2)}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtNum(p.last_price, 2)}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtNum(p.market_value, 2)}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtPct(p.weight)}</td>
-                    <td className={`px-3 py-1.5 text-right ${COLOR[signOf(p.unrealized)]}`}>{fmtNum(p.unrealized, 2)}</td>
-                    <td className="px-3 py-1.5 text-dim">{p.sector} · {p.asset_class}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="flex flex-col gap-3">
+            <div className="panel overflow-auto">
+              <table className="w-full font-mono text-xs">
+                <thead><tr className="border-b border-edge text-dim">
+                  <th className="px-3 py-2 text-left">Symbol</th><th className="px-3 py-2 text-right">Qty</th>
+                  <th className="px-3 py-2 text-right">Avg</th><th className="px-3 py-2 text-right">Last</th>
+                  <th className="px-3 py-2 text-right">Value</th><th className="px-3 py-2 text-right">Weight</th>
+                  <th className="px-3 py-2 text-right">P&L</th><th className="px-3 py-2 text-left">Sector</th>
+                </tr></thead>
+                <tbody>
+                  {data.positions.map((p) => (
+                    <tr
+                      key={p.symbol}
+                      onClick={() => setPicked(p.symbol === picked ? null : p.symbol)}
+                      title="Click to see the stop-loss and take-profit levels on the chart"
+                      className={`cursor-pointer border-b border-edge hover:bg-panel2 ${picked === p.symbol ? 'bg-panel2 text-live' : 'text-fg'}`}
+                    >
+                      <td className="px-3 py-1.5">{p.symbol}</td>
+                      <td className="px-3 py-1.5 text-right">{p.quantity}</td>
+                      <td className="px-3 py-1.5 text-right">{fmtNum(p.avg_price, 2)}</td>
+                      <td className="px-3 py-1.5 text-right">{fmtNum(p.last_price, 2)}</td>
+                      <td className="px-3 py-1.5 text-right">{fmtNum(p.market_value, 2)}</td>
+                      <td className="px-3 py-1.5 text-right">{fmtPct(p.weight)}</td>
+                      <td className={`px-3 py-1.5 text-right ${COLOR[signOf(p.unrealized)]}`}>{fmtNum(p.unrealized, 2)}</td>
+                      <td className="px-3 py-1.5 text-dim">{p.sector} · {p.asset_class}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {picked ? (
+              <PositionChart symbol={picked} plan={pickedPlan} lastPrice={livePrice} />
+            ) : (
+              <div className="font-mono text-[11px] text-dim">
+                Click a position to see its stop-loss and take-profit levels on the chart.
+              </div>
+            )}
           </div>
         )}
 

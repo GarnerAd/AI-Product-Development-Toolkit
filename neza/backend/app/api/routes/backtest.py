@@ -1,0 +1,120 @@
+"""Backtesting endpoints for the BTST screen.
+
+Price data is real Alpaca daily bars when available (equities and crypto), with
+the deterministic synthetic generator as the offline fallback. Each response
+carries `source` so the screen can say which one it is looking at instead of
+implying real-market results either way.
+"""
+from __future__ import annotations
+
+import json
+
+from fastapi import APIRouter, HTTPException, Query
+
+from ...schemas.backtest import BacktestRequest, OptimizationRequest, VolSurfaceResponse
+from ...services.backtest import service, strategies, trials
+from ...services.backtest import volsurface as vs
+
+router = APIRouter()
+
+
+def _strategy_payload(key: str, spec: dict) -> dict:
+    return {
+        "id": key,
+        "name": spec["name"],
+        "description": spec["description"],
+        "default_params": spec["default_params"],
+        "grid": spec["grid"],
+        "asset_class": spec.get("asset_class", "equity"),
+        "live": bool(spec.get("live")),
+        "panel": bool(spec.get("panel")),
+        "symbol": spec.get("symbol"),
+    }
+
+
+@router.get("/strategies")
+def list_strategies() -> dict:
+    return {
+        "strategies": [
+            _strategy_payload(key, spec) for key, spec in strategies.STRATEGIES.items()
+        ]
+    }
+
+
+@router.get("/strategies/status")
+def strategies_status() -> dict:
+    """Verdict of the nightly review and the last accepted walk-forward params."""
+    from ...db import get_session
+    from ...db.models import StrategyState
+
+    session = get_session()
+    try:
+        rows = {row.name: row for row in session.query(StrategyState).all()}
+        ledger = trials.summary_by_strategy()
+        out = []
+        for key, spec in strategies.STRATEGIES.items():
+            row = rows.get(key)
+            tuned: dict = {}
+            if row is not None and row.params_json:
+                try:
+                    loaded = json.loads(row.params_json)
+                    if isinstance(loaded, dict):
+                        tuned = loaded
+                except ValueError:
+                    tuned = {}
+            out.append(
+                {
+                    **_strategy_payload(key, spec),
+                    "enabled": bool(row.enabled) if row is not None else True,
+                    "reviewed": row is not None,
+                    "last_score": row.last_score if row is not None else None,
+                    "consecutive_failures": (row.consecutive_failures or 0) if row is not None else 0,
+                    "note": (row.note or "") if row is not None else "",
+                    # From the trial ledger, not StrategyState: how many real-bar
+                    # verdicts were ever recorded and the best of them.
+                    "attempts": ledger.get(key, {}).get("attempts", 0),
+                    "best_deflated_sharpe": ledger.get(key, {}).get("best_deflated_sharpe"),
+                    "last_trial_at": ledger.get(key, {}).get("last_trial_at"),
+                    "tuned_params": tuned,
+                    "active_params": {**spec["default_params"], **tuned},
+                    "updated_at": row.updated_at.isoformat() if row is not None and row.updated_at else None,
+                }
+            )
+    finally:
+        session.close()
+    return {"strategies": out}
+
+
+@router.get("/strategies/history")
+def strategies_history(
+    strategy: str | None = Query(None, description="restrict to one strategy id"),
+    limit: int = Query(100, ge=1, le=500),
+) -> dict:
+    """The trial ledger, newest first: every recorded gate verdict with its reasons."""
+    return {"trials": trials.history(strategy, limit)}
+
+
+@router.post("/run")
+def run(req: BacktestRequest) -> dict:
+    try:
+        return service.run_backtest(req.strategy, req.params, req.symbol, req.days)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/optimize")
+def optimize(req: OptimizationRequest) -> dict:
+    try:
+        return service.run_optimization(req.strategy, req.symbol, req.days)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/vol-surface", response_model=VolSurfaceResponse)
+def vol_surface(symbol: str = Query("SPY"), days: int = Query(504)) -> dict:
+    ohlcv, _, source = service._data(symbol, days)  # noqa: SLF001 - internal access is fine here
+    return {
+        "symbol": symbol,
+        "source": source,
+        **vs.vol_surface(ohlcv["close"].to_numpy()),
+    }

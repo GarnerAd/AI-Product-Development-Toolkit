@@ -15,6 +15,7 @@ import type {
   NodeStreamEvent,
   OrderTicket,
   OptimizationResponse,
+  OptionsChainResponse,
   PlaceOrderOutcome,
   PlaceOrderRequest,
   PortfolioOverview,
@@ -30,6 +31,8 @@ import type {
   ResearchData,
   ResearchFilings,
   ResearchNews,
+  ExitPlanView,
+  PortfolioInsights,
   ResearchRelationships,
   ResearchTechnicals,
   Candle,
@@ -74,12 +77,18 @@ export const api = {
   setLiveTrading: (enabled: boolean) =>
     post<LiveTradingResult>('/api/system/live-trading/toggle', { confirm: true, enabled }),
   tickerChips: () => get<{ chips: TickerChip[] }>('/api/markets/ticker-chips'),
-  newsWire: () => get<{ items: NewsItem[] }>('/api/markets/news-wire'),
+  newsWire: (params: { count?: number; sentiment?: boolean } = {}) => {
+    const qs = new URLSearchParams()
+    if (params.count) qs.set('count', String(params.count))
+    if (params.sentiment) qs.set('sentiment', 'true')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return get<{ items: NewsItem[] }>(`/api/markets/news-wire${suffix}`)
+  },
   sessions: () => get<{ sessions: SessionState[] }>('/api/system/sessions'),
   research: (symbol: string) => get<ResearchData>(`/api/markets/research/${encodeURIComponent(symbol)}`),
-  candles: (symbol: string, period: string) =>
+  candles: (symbol: string, period: string, interval: string = '1d') =>
     get<{ symbol: string; candles: Candle[] }>(
-      `/api/markets/candles/${encodeURIComponent(symbol)}?period=${period}`,
+      `/api/markets/candles/${encodeURIComponent(symbol)}?period=${period}&interval=${interval}`,
     ),
   technicals: (symbol: string) =>
     get<ResearchTechnicals>(`/api/markets/technicals/${encodeURIComponent(symbol)}`),
@@ -89,6 +98,9 @@ export const api = {
     get<ResearchFilings>(`/api/markets/filings/${encodeURIComponent(symbol)}`),
   news: (symbol: string) =>
     get<ResearchNews>(`/api/markets/news/${encodeURIComponent(symbol)}`),
+  /** Read-only option chain (expiry → calls/puts with live quotes). */
+  optionsChain: (symbol: string) =>
+    get<OptionsChainResponse>(`/api/markets/options/chain/${encodeURIComponent(symbol)}`),
   sessionCountdowns: () => get<{ countdowns: SessionCountdown[] }>('/api/system/session-countdowns'),
   overview: (timeframe: Timeframe) =>
     get<MarketOverview>(`/api/markets/overview?timeframe=${timeframe}`),
@@ -142,6 +154,11 @@ export const api = {
   /** Per-trade profit and loss (FIFO-matched closed trades + open positions). */
   portfolioTradePnl: (key: string) =>
     get<TradePnlResult>(`/api/portfolio/portfolios/${encodeURIComponent(key)}/trade-pnl`),
+  /** Stop-loss / take-profit levels for every open position (exit plans). */
+  exitPlans: () => get<{ plans: ExitPlanView[] }>('/api/portfolio/exit-plans'),
+  /** AI read of one portfolio: exposure, P&L and the nearest exit level. */
+  portfolioInsights: (key: string) =>
+    get<PortfolioInsights>(`/api/portfolio/portfolios/${encodeURIComponent(key)}/insights`),
 
   // Live broker book (Alpaca paper account, marked to streamed prices).
   brokerAccount: () => get<BrokerAccountView>('/api/broker/account'),

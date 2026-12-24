@@ -1,0 +1,142 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Theme tokens. Each is a space-separated RGB triplet consumed by Tailwind as
+   `rgb(var(--c-*) / <alpha-value>)`. The PAPER theme just swaps the triplet. */
+:root {
+  color-scheme: dark;
+  --c-void: 10 10 10;       /* near-black app background */
+  --c-panel: 17 17 17;      /* card / panel background */
+  --c-panel2: 22 22 22;     /* raised chrome (top/status bars) */
+  --c-edge: 38 38 38;       /* 1px borders */
+  --c-fg: 229 231 235;      /* primary text */
+  --c-dim: 100 116 139;     /* muted / labels */
+  --c-pos: 34 197 94;       /* positive / green */
+  --c-neg: 239 68 68;       /* negative / red */
+  --c-live: 34 211 238;     /* streaming / teal-cyan */
+  --c-accent: 168 85 247;   /* highlights / purple */
+  --c-warn: 245 158 11;     /* caution / amber */
+  --c-allocation: 168 85 247;
+}
+
+[data-theme='paper'] {
+  color-scheme: light;
+  --c-void: 243 239 230;    /* cream app background #f3efe6 */
+  --c-panel: 255 253 249;   /* white-ish cards */
+  --c-panel2: 240 236 226;  /* raised chrome (deeper cream) */
+  --c-edge: 216 210 196;    /* warm-grey 1px borders */
+  --c-fg: 42 39 35;         /* primary text */
+  --c-dim: 138 130 117;     /* muted labels */
+  --c-pos: 31 122 61;       /* deep green */
+  --c-neg: 179 53 43;       /* brick red */
+  --c-live: 14 116 144;     /* teal */
+  --c-accent: 184 116 26;   /* amber/ochre #b8741a */
+  --c-warn: 180 83 9;       /* amber */
+  --c-allocation: 124 58 237; /* purple (allocation charts stay purple) */
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-void text-fg font-sans antialiased text-sm;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(var(--c-edge)) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: rgb(var(--c-edge));
+    border-radius: 4px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+@layer components {
+  /* Panel card: thin 1px border, slightly raised background */
+  .panel {
+    @apply border border-edge bg-panel rounded-[2px];
+  }
+  /* Small uppercase, letter-spaced card label */
+  .label {
+    @apply font-sans text-[10px] font-semibold uppercase tracking-[0.18em] text-dim;
+  }
+  /* Monospace tabular numbers for all data */
+  .num {
+    @apply font-mono tabular-nums;
+  }
+  /* Terminal-style button */
+  .btn {
+    @apply cursor-pointer select-none border border-edge px-3 py-1 text-[11px] font-medium uppercase tracking-widest text-dim transition-colors hover:border-live hover:text-live;
+  }
+}
+
+/* Scrolling LIVE WIRE ticker (status bar) */
+@keyframes ticker {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+.news-ticker {
+  display: inline-flex;
+  animation: ticker 40s linear infinite;
+}
+
+/* Live value flash: brief tint when a streamed number changes */
+@keyframes flash-up {
+  from {
+    background-color: rgb(var(--c-pos) / 0.3);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+@keyframes flash-down {
+  from {
+    background-color: rgb(var(--c-neg) / 0.3);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+.flash-up {
+  animation: flash-up 650ms ease-out;
+}
+.flash-down {
+  animation: flash-down 650ms ease-out;
+}
+
+/* React Flow edges read the live token; the canvas reads the app background. */
+.react-flow__edge-path {
+  stroke: rgb(var(--c-live)) !important;
+  stroke-width: 1.5 !important;
+}
+@keyframes neza-dash {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+.react-flow__edge.animated .react-flow__edge-path {
+  stroke-dasharray: 6 6;
+  animation: neza-dash 1.1s linear infinite;
+}
+.react-flow {
+  background: rgb(var(--c-void));
+}
+.react-flow__handle {
+  width: 7px;
+  height: 7px;
+}

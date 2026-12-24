@@ -1,0 +1,187 @@
+"""FastAPI application entry point.
+
+Builds the app, wires middleware, and mounts the REST routers and the
+WebSocket streaming endpoint. The lifespan initialises the database,
+    scheduler, broker connection, and persistent Alpaca execution/market-data
+    streams.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from .api.routes import agents, backtest, broker, markets, nodes, portfolio, system
+from .api.ws import router as ws_router
+from .config import get_settings
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Startup/shutdown hooks.
+
+    Initialises SQLite, the scheduler, the broker singleton (verified against
+    Alpaca at startup), and persistent Alpaca execution/market-data streams.
+    """
+    settings = get_settings()
+    app.state.settings = settings
+    from .db import init_db
+
+    init_db()
+
+    app.state.scheduler = None
+    if settings.enable_scheduler:
+        from .scheduler import Scheduler
+
+        app.state.scheduler = Scheduler()
+        app.state.scheduler.start()
+
+    # --- Broker: singleton, verified at startup ---------------------------
+    app.state.broker = None
+    app.state.broker_connected = False
+    app.state.broker_account = None
+    app.state.broker_checked_at = None
+    app.state.live_trading_enabled = False
+    app.state.stream = None
+    app.state.market_data_stream = None
+    from .brokers import get_broker
+
+    broker = get_broker()
+    app.state.broker = broker
+
+    # Load live-trading flag from persistent SystemFlag table
+    try:
+        from .db import get_session
+        from .db.models import SystemFlag
+
+        session = get_session()
+        try:
+            flag = session.get(SystemFlag, "live_trading_enabled")
+            if flag is not None and flag.value.lower() == "true":
+                # The persisted flag is an operator's past decision, not current
+                # authority. Re-check the environment, so a restart after the keys
+                # or TRADING_MODE were pulled back cannot resume live routing.
+                from .services.live_guard import live_blockers
+
+                blockers = live_blockers(settings)
+                if blockers:
+                    logger.error(
+                        "Live trading is flagged on but NOT authorised (%s). "
+                        "Staying on the paper API.",
+                        "; ".join(blockers),
+                    )
+                else:
+                    app.state.live_trading_enabled = True
+                    if broker and hasattr(broker, "live_enabled"):
+                        broker.live_enabled = True
+                    logger.warning(
+                        "LIVE TRADING ENABLED — orders route to Alpaca's LIVE API with "
+                        "real money. The kill switch flattens every position."
+                    )
+        finally:
+            session.close()
+    except Exception as exc:
+        logger.warning("Could not load live-trading flag: %s", exc)
+
+    if broker.is_available():
+        try:
+            account = await asyncio.to_thread(broker.get_account)
+            app.state.broker_connected = True
+            app.state.broker_account = {
+                "cash": account.cash,
+                "equity": account.equity,
+                "buying_power": account.buying_power,
+            }
+            app.state.broker_checked_at = time.time()
+            logger.info(
+                "Broker connected: %s, mode=%s, equity=%s",
+                broker.name,
+                settings.trading_mode,
+                account.equity,
+            )
+        except Exception as exc:
+            app.state.broker_connected = False
+            app.state.broker_account = None
+            app.state.broker_checked_at = time.time()
+            logger.warning("Broker connection failed at startup: %s", exc)
+    else:
+        app.state.broker_checked_at = time.time()
+
+    # --- Streams: execution/account plus live Alpaca stock prices ----------
+    from .services.broker_stream import BrokerStream
+    from .services.market_data.alpaca_stream import AlpacaMarketDataStream
+    from .services.market_data.crypto_stream import AlpacaCryptoFeed
+
+    stream = BrokerStream()
+    app.state.stream = stream
+    await stream.start()
+
+    # A fill or account change makes the cached book stale, so the UI reflects
+    # it on the next tick instead of waiting for the cache to expire.
+    def _on_broker_event(event: dict) -> None:
+        if event.get("type") in ("trade_updates", "account_update"):
+            from .services import broker_book
+
+            broker_book.invalidate()
+
+    stream.add_callback(_on_broker_event)
+    app.state.market_data_stream = AlpacaMarketDataStream()
+    await app.state.market_data_stream.start()
+    # Crypto keeps the tape alive when US equities are closed. Polled over REST
+    # because Alpaca's Basic plan allows only one market-data WebSocket, and the
+    # equity stream holds it.
+    app.state.crypto_stream = AlpacaCryptoFeed()
+    await app.state.crypto_stream.start()
+    logger.info("Broker and market-data stream tasks started")
+
+    yield
+
+    if app.state.stream is not None:
+        await app.state.stream.stop()
+    if app.state.market_data_stream is not None:
+        await app.state.market_data_stream.stop()
+    if getattr(app.state, "crypto_stream", None) is not None:
+        await app.state.crypto_stream.stop()
+    if app.state.scheduler is not None:
+        app.state.scheduler.shutdown()
+    from .brokers import shutdown_broker
+
+    shutdown_broker()
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        description="Autonomous multi-agent trading terminal",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(system.router, prefix="/api/system", tags=["system"])
+    app.include_router(markets.router, prefix="/api/markets", tags=["markets"])
+    app.include_router(backtest.router, prefix="/api/backtest", tags=["backtest"])
+    app.include_router(portfolio.router, prefix="/api/portfolio", tags=["portfolio"])
+    app.include_router(broker.router, prefix="/api/broker", tags=["broker"])
+    app.include_router(agents.router, prefix="/api/agents", tags=["agents"])
+    app.include_router(nodes.router, prefix="/api/nodes", tags=["nodes"])
+    app.include_router(ws_router)
+
+    return app
+
+
+app = create_app()

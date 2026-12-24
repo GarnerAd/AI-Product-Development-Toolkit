@@ -1,0 +1,312 @@
+"""The exit plan: how much is at risk, where the stop sits, and where the take-profit is.
+
+Every entry gets one. Before this module the stop was a flat 5% and the target a
+flat 10% for every instrument on earth, computed from a hardcoded percentage
+rather than from how much the thing actually moves. On a name with a 3% daily
+range that stop sits inside one day's noise, so a correct call still gets
+stopped out; on a quiet name it risks 5% to make 10% when the real bar for a
+2.5R trade is much closer.
+
+Three ideas do the work:
+
+* **R** — one unit of risk. The stop distance *is* R. Everything the position
+  manager does (breakeven at +1R, half off at +1R, trail at +2R) is measured in
+  R, so a trade is judged against what it was willing to lose, not against a
+  percentage that ignores volatility.
+* **Risk-first sizing** — the position is sized so that a stop-out costs a fixed
+  fraction of NAV. A wide, volatile instrument therefore buys a smaller position
+  rather than an equally-sized, far riskier one.
+* **Volatility-scaled placement** — the stop is 2 ATR away and the target 2.5R
+  away, so both scale with the instrument instead of being decimals.
+
+Plans persist in the flag table because a restart must not forget where a
+position's stop belongs.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
+
+# Stop distance, in daily volatility units. Two sigma is far enough outside the
+# noise that a normal day does not take the trade out, and close enough that the
+# resulting position is still a real size.
+STOP_ATR_MULT = 2.0
+# Reward multiple. 2.5R on a 2 ATR stop means the target sits 5 ATR away: a
+# genuine trend move, not a scalp that fees will eat.
+TARGET_R_MULT = 2.5
+# Fraction of NAV lost if the stop is hit, before the confidence tilt.
+RISK_PER_TRADE = 0.0075
+# Position size bounds as a fraction of NAV. The floor keeps a trade large
+# enough that slippage is not the whole P/L; the ceiling keeps one wide-stop
+# instrument from becoming the portfolio.
+MIN_NOTIONAL_PCT = 0.015
+MAX_NOTIONAL_PCT = 0.12
+# Crypto's realized volatility is several times an equity's and its evidence is
+# thinner, so the same signal buys half the exposure.
+CRYPTO_SIZE_FACTOR = 0.5
+# A stop closer than this is inside the spread; wider than this is a lottery
+# ticket rather than a risk-managed position.
+MIN_STOP_PCT = 0.010
+MAX_STOP_PCT = 0.15
+# Trailing distance once a position is running.
+TRAIL_R_MULT = 1.5
+# Fraction of the position taken off at +1R — the half that makes a winner real
+# and pays for the losers.
+PARTIAL_AT_R = 1.0
+PARTIAL_FRACTION = 0.5
+
+_FLAG_PREFIX = "exit_plan:"
+
+
+def bare(symbol: str) -> str:
+    return symbol.replace("/", "").upper()
+
+
+@dataclass
+class ExitPlan:
+    """The risk contract for one open position."""
+
+    symbol: str
+    side: str                     # "buy" | "sell"
+    entry: float
+    stop: float
+    target: float
+    atr: float                    # one daily move, in price units
+    risk_per_unit: float          # abs(entry - stop) == 1R
+    quantity: float               # size at entry
+    opened_at: str
+    strategy_id: str | None = None
+    max_hold_days: int = 30
+    partial_done: bool = False
+    peak: float | None = None     # best price since entry, for the trail
+    news_score: float | None = None
+    history: list[str] = field(default_factory=list)
+
+    # --- derived values -------------------------------------------------
+    @property
+    def direction(self) -> int:
+        return 1 if self.side == "buy" else -1
+
+    def r_multiple(self, price: float) -> float:
+        """How many R the position is up (negative when it is losing)."""
+        if self.risk_per_unit <= 0:
+            return 0.0
+        return self.direction * (price - self.entry) / self.risk_per_unit
+
+    def new_peak(self, price: float) -> float:
+        peak = self.peak if self.peak is not None else self.entry
+        return max(peak, price) if self.direction > 0 else min(peak, price)
+
+    def stop_for(self, price: float) -> float:
+        """The stop this position should have at `price`, ratcheted, never looser.
+
+        Below +1R the original stop stands. At +1R the trade is moved to
+        breakeven, because a winner that turns into a loser is the single most
+        expensive thing an autonomous system does. Beyond +2R it trails one and
+        a half R behind the best print, so a trend is given room to keep paying
+        while the give-back stays bounded.
+        """
+        r = self.r_multiple(price)
+        peak = self.new_peak(price)
+        if r >= 2.0:
+            trail = peak - self.direction * TRAIL_R_MULT * self.risk_per_unit
+            candidate = max(trail, self.entry) if self.direction > 0 else min(trail, self.entry)
+        elif r >= 1.0:
+            candidate = self.entry
+        else:
+            candidate = self.stop
+        # A stop only ever tightens. Widening one to fit a worse price would
+        # convert a managed position back into an open-ended bet.
+        if self.direction > 0:
+            return max(self.stop, candidate)
+        return min(self.stop, candidate)
+
+    def target_hit(self, price: float) -> bool:
+        return price >= self.target if self.direction > 0 else price <= self.target
+
+    def age_days(self, now: datetime | None = None) -> float:
+        now = now or datetime.now(timezone.utc)
+        try:
+            opened = datetime.fromisoformat(self.opened_at.replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            return 0.0
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=timezone.utc)
+        return max((now - opened).total_seconds() / 86_400.0, 0.0)
+
+    def time_stop_hit(self, now: datetime | None = None) -> bool:
+        return self.max_hold_days > 0 and self.age_days(now) >= self.max_hold_days
+
+    def partial_quantity(self, held: float) -> float:
+        """How much to sell at +1R. Never more than is actually held."""
+        if self.partial_done or held <= 0:
+            return 0.0
+        return round(held * PARTIAL_FRACTION, 8)
+
+
+def daily_move(symbol: str, price: float, lookback: int = 20) -> float:
+    """One-day move in price units — the ATR proxy used to place exits.
+
+    Close-to-close sigma rather than true range: the pipeline carries closes for
+    every symbol (including synthetic fallbacks), while high/low only exist for
+    the batch bar fetches. For a random walk the two agree closely enough to
+    place a stop, and this cannot fail on a symbol the provider does not serve.
+    """
+    from . import universe
+
+    try:
+        returns = universe.returns_series(symbol).to_numpy()
+    except Exception:  # noqa: BLE001 — an unpriced symbol must not break the loop
+        return price * MAX_STOP_PCT / STOP_ATR_MULT
+    if len(returns) == 0 or price <= 0:
+        return price * MAX_STOP_PCT / STOP_ATR_MULT
+
+    window = returns[-lookback:] if len(returns) >= lookback else returns
+    mean = float(window.mean())
+    sigma = float(((window - mean) ** 2).mean()) ** 0.5
+    # A degenerate or absurd sigma (a halted name, a single print) would place
+    # the stop at zero or a mile away, so it is clamped to a tradable band.
+    lo = price * MIN_STOP_PCT / STOP_ATR_MULT
+    hi = price * MAX_STOP_PCT / STOP_ATR_MULT
+    return min(max(sigma * price, lo), hi)
+
+
+def build(
+    *,
+    symbol: str,
+    price: float,
+    nav: float,
+    confidence: float,
+    side: str = "buy",
+    strategy_id: str | None = None,
+    max_hold_days: int = 30,
+    news_score: float | None = None,
+    now: datetime | None = None,
+    target_weight: float = 1.0,
+) -> ExitPlan | None:
+    """Size the trade from its own risk and place stop + target off volatility."""
+    if price <= 0 or nav <= 0:
+        return None
+    weight = min(max(float(target_weight), 0.0), 1.0)
+    if weight <= 0.0:
+        return None  # the strategy asked for no exposure today
+
+    atr = daily_move(symbol, price)
+    risk_per_unit = STOP_ATR_MULT * atr
+    # Confidence tilts the bet between 60% and 100% of the risk budget. It never
+    # turns a weak signal into a large one — that is how a noisy model blows up.
+    conf = min(max(confidence, 0.0), 1.0)
+    budget = nav * RISK_PER_TRADE * (0.6 + 0.4 * conf) * weight
+    quantity = budget / risk_per_unit
+
+    notional = quantity * price
+    # The cap has to carry the same confidence tilt as the risk budget. Without
+    # it, any name whose 2 ATR stop is close enough pins to the ceiling and every
+    # confidence ends up the same size — the budget stops mattering entirely.
+    max_notional = nav * MAX_NOTIONAL_PCT * (0.6 + 0.4 * conf) * weight
+    if "/" in symbol:
+        max_notional *= CRYPTO_SIZE_FACTOR
+    min_notional = nav * MIN_NOTIONAL_PCT * weight
+    if notional > max_notional:
+        quantity = max_notional / price
+    elif notional < min_notional:
+        quantity = min_notional / price
+
+    quantity = round(quantity, 8 if "/" in symbol else 4)
+    if quantity <= 0:
+        return None
+
+    direction = 1 if side == "buy" else -1
+    stop = round(price - direction * risk_per_unit, 4)
+    target = round(price + direction * TARGET_R_MULT * risk_per_unit, 4)
+    return ExitPlan(
+        symbol=symbol,
+        side=side,
+        entry=round(price, 4),
+        stop=stop,
+        target=target,
+        atr=round(atr, 6),
+        risk_per_unit=round(risk_per_unit, 6),
+        quantity=quantity,
+        opened_at=(now or datetime.now(timezone.utc)).isoformat(),
+        strategy_id=strategy_id,
+        max_hold_days=max_hold_days,
+        peak=round(price, 4),
+        news_score=news_score,
+    )
+
+
+# --- persistence ------------------------------------------------------------
+
+def save(plan: ExitPlan) -> None:
+    from .flags import set_flag
+
+    set_flag(_FLAG_PREFIX + bare(plan.symbol), json.dumps(asdict(plan)))
+
+
+def load(symbol: str) -> ExitPlan | None:
+    from .flags import get_flag
+
+    raw = get_flag(_FLAG_PREFIX + bare(symbol))
+    if not raw:
+        return None
+    try:
+        return ExitPlan(**json.loads(raw))
+    except (ValueError, TypeError):
+        logger.warning("unreadable exit plan for %s; treating as unmanaged", symbol)
+        return None
+
+
+def clear(symbol: str) -> None:
+    """Forget a flat position's plan.
+
+    An orphan plan would otherwise re-arm a stop against a position that no
+    longer exists — the same failure the stop orphan-cleanup exists to prevent.
+    """
+    from .flags import set_flag
+
+    set_flag(_FLAG_PREFIX + bare(symbol), "")
+
+
+def list_plans() -> list[dict]:
+    """Every stored plan as a plain dict — for the dashboard's level overlay.
+
+    Plans are flag rows keyed `exit_plan:<bare symbol>`; a corrupt or empty
+    row is skipped rather than failing the whole list.
+    """
+    from ..db import get_session
+    from ..db.models import SystemFlag
+
+    out: list[dict] = []
+    try:
+        session = get_session()
+        try:
+            rows = (
+                session.query(SystemFlag)
+                .filter(SystemFlag.name.like(_FLAG_PREFIX + "%"))
+                .all()
+            )
+            for row in rows:
+                if not row.value:
+                    continue
+                try:
+                    plan = ExitPlan(**json.loads(row.value))
+                except (ValueError, TypeError):
+                    continue
+                out.append(asdict(plan))
+        finally:
+            session.close()
+    except Exception:  # noqa: BLE001 — an unreadable store must not break the screen
+        logger.warning("could not list exit plans", exc_info=True)
+    return out
+
+
+def record(plan: ExitPlan, note: str) -> None:
+    """Append to the plan's own audit trail, newest last, bounded."""
+    stamp = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
+    plan.history = (plan.history + [f"{stamp} {note}"])[-8:]
+

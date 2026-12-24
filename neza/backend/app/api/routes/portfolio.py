@@ -95,3 +95,27 @@ def trade_pnl(key: str) -> dict:
     positions are returned separately as unrealised P&L.
     """
     return trade_pl.trade_pl(key)
+
+
+@router.get("/exit-plans")
+def exit_plans() -> dict:
+    """Stop-loss and take-profit levels for every open position.
+
+    The PositionManager writes one exit plan per entry; the dashboard overlays
+    these on the position's chart. A symbol without a plan simply has no lines.
+    """
+    from ...services import exit_plan
+
+    return {"plans": exit_plan.list_plans()}
+
+
+@router.get("/portfolios/{key}/insights")
+def portfolio_insights(key: str) -> dict:
+    """AI read of the book: exposure, P&L and the nearest exit level.
+
+    Uses the configured LLM with a deterministic fallback, so the button works
+    with or without a key.
+    """
+    from ...services.portfolio import insights
+
+    return insights.portfolio_insights(key)
