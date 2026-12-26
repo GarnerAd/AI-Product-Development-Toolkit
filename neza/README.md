@@ -132,9 +132,38 @@ in-app browser, and note plain HTTP is a non-secure context: the wake lock in
 `lib/wakeLock.ts` cannot engage, so expect the stream to stop when the screen
 locks — HTTPS (Caddy, or `tailscale serve`) is what fixes that.
 
-The API has no authentication yet, so anything on the same Wi-Fi can reach it and
-trade. That was already true through Vite's proxy; it is not new, and a token is
-the fix.
+### Locking it down (the API token)
+
+Serving `/api` from the same origin as the page is what made the phone work, and
+it also puts `POST /api/broker/orders`, the live-trading toggle and the kill
+switch in reach of everything else on that Wi-Fi. The bind address was never the
+access control — a shared token is.
+
+```bash
+make token        # mints API_TOKEN into neza/.env and prints it
+make supervise    # or re-run `make app` — the API reads it at startup
+```
+
+Open the dashboard, paste the token into the lock screen, and that device
+remembers it (localStorage). Underneath, the page sends
+`Authorization: Bearer <token>` on every fetch and `?token=<token>` on the
+WebSocket upgrade — a browser cannot set a header on a socket, so that one
+connection carries the token in the URL.
+
+- Only `/`, the built bundle and `/api/system/health` answer without a token: the
+  lock screen has to load in order to ask for one, and the launchd agent polls
+  health to decide the server is up. `/docs` and the OpenAPI schema stay public
+  too — the route list, no data, and a schema you cannot call is not much use.
+- An unknown `/api/*` path is refused with 401 rather than 404, so the guard
+  cannot be used to discover which routes exist.
+- `make token-rotate` replaces the token; every device is asked again, and the
+  API has to be restarted to read the new value.
+- With `API_TOKEN` empty the API is as open as it was before, and the startup
+  log prints a WARNING saying so. Nothing is silently unauthenticated.
+- This is a shared secret over plain HTTP, so it stops the casual case — a guest
+  on your Wi-Fi, a laptop that finds the port — not a network you do not trust.
+  Anything that can sniff the packets can read the token; HTTPS (Caddy,
+  `tailscale serve`) is the next layer.
 
 ### Keep it running (supervised)
 
@@ -161,8 +190,9 @@ make unsupervise         # stop and remove the agents
   lets a phone on the LAN open `http://<mac-ip>:8000` with `/api` and `/ws` on
   the same origin (see *From your phone*). It can place orders and flip the
   live-trading flag, so that address is reachable from your network — as it
-  already was through Vite's proxy on :5173. Uses `http://127.0.0.1:8000/docs`,
-  not `localhost:8000`.
+  already was through Vite's proxy on :5173. Set `API_TOKEN` (`make token`) to
+  put it behind the lock screen; see *Locking it down*. Uses
+  `http://127.0.0.1:8000/docs`, not `localhost:8000`.
 - Logs: `.logs/backend.supervisor.log` / `.err.log`, `.logs/vite.supervisor.*`.
 - Plists are rendered from this checkout (absolute paths) into
   `~/Library/LaunchAgents/`; nothing about your home directory is committed.

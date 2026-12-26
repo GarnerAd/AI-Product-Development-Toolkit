@@ -21,6 +21,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from ..config import get_settings
 from ..services import broker_book
 from ..services.market_data.provider import get_provider
+from .auth import token_ok
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,13 @@ manager = ConnectionManager()
 
 @router.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
+    # The one place a query-string token is accepted: the browser WebSocket API
+    # gives the client no way to set a header on the upgrade. Refused before
+    # `accept`, so a rejection is a failed handshake — no frames, no hello, and
+    # nothing about the book.
+    if not token_ok(ws.query_params.get("token")):
+        await ws.close(code=1008)
+        return
     await manager.connect(ws)
     await ws.send_json({"type": "hello", "app": get_settings().app_name, "t": time.time()})
     try:

@@ -47,27 +47,53 @@ import type {
   WorkflowSummary,
   YieldPoint,
 } from './types'
+import { getToken, notifyUnauthorized } from './token'
 
-/** Tiny typed REST client. All requests are same-origin via the Vite proxy. */
+/** Tiny typed REST client. All requests are same-origin: the Vite proxy in
+ *  development, uvicorn itself when the API serves the built dashboard. */
+
+/** A 401 — the API wants the token, or no longer accepts the one we hold. */
+export class UnauthorizedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'UnauthorizedError'
+  }
+}
+
+/** Auth headers for a request; empty when the API has no token configured. */
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const token = getToken()
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : extra
+}
+
+/** Throw the failure a non-2xx response deserves, telling the gate on a 401. */
+function fail(method: string, path: string, status: number): never {
+  if (status === 401) {
+    notifyUnauthorized()
+    throw new UnauthorizedError(`${method} ${path} → 401`)
+  }
+  throw new Error(`${method} ${path} → ${status}`)
+}
+
 async function get<T>(path: string): Promise<T> {
-  const res = await fetch(path)
-  if (!res.ok) throw new Error(`GET ${path} → ${res.status}`)
+  const res = await fetch(path, { headers: authHeaders() })
+  if (!res.ok) fail('GET', path, res.status)
   return res.json() as Promise<T>
 }
 
 async function del<T>(path: string): Promise<T> {
-  const res = await fetch(path, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`DELETE ${path} → ${res.status}`)
+  const res = await fetch(path, { method: 'DELETE', headers: authHeaders() })
+  if (!res.ok) fail('DELETE', path, res.status)
   return res.json() as Promise<T>
 }
 
 async function post<T>(path: string, body: unknown = {}): Promise<T> {
   const res = await fetch(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(body ?? {}),
   })
-  if (!res.ok) throw new Error(`POST ${path} → ${res.status}`)
+  if (!res.ok) fail('POST', path, res.status)
   return res.json() as Promise<T>
 }
 
@@ -170,7 +196,6 @@ export const api = {
     del<{ cancelled: boolean; order_id: string }>(
       `/api/broker/orders/${encodeURIComponent(orderId)}`,
     ),
-
   dashboard: () => get<AgentDashboard>('/api/agents/dashboard'),
   killSwitch: () => post<{ active: boolean; cancelled_orders: number; flattened_positions: number }>('/api/agents/kill-switch'),
   killSwitchReset: () => post<{ active: boolean }>('/api/agents/kill-switch/reset'),
@@ -196,9 +221,10 @@ export const api = {
   ): Promise<void> => {
     const res = await fetch('/api/nodes/execute/stream', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(b),
     })
+    if (res.status === 401) fail('POST', '/api/nodes/execute/stream', 401)
     if (!res.ok || !res.body) throw new Error(`POST /api/nodes/execute/stream → ${res.status}`)
 
     const reader = res.body.getReader()

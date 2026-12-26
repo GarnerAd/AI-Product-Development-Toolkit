@@ -20,12 +20,32 @@ import json
 import sys
 import time
 import urllib.request
+from pathlib import Path
+from urllib.parse import quote
+
+# The assertions below compare shapes against the enums they come from rather
+# than against a written-down count. Reading them needs the app importable, so
+# the backend directory is put on the path — the script is run from the venv
+# that serves it, whatever the working directory is.
+_BACKEND = Path(__file__).resolve().parents[1] / "backend"
+if str(_BACKEND) not in sys.path:
+    sys.path.insert(0, str(_BACKEND))
+
+from app.config import get_settings  # noqa: E402 — after the path is set
+from app.schemas.agent import AgentRole  # noqa: E402 — after the path is set
 
 BASE = "http://127.0.0.1:8000"
 
+# The API asks for a token whenever API_TOKEN is set, which it must be as soon
+# as the server is reachable from the phone. Read from the same .env the server
+# reads, so one setting covers both; empty leaves these calls unauthenticated.
+_TOKEN = get_settings().api_token.strip()
+AUTH = {"Authorization": f"Bearer {_TOKEN}"} if _TOKEN else {}
+
 
 def get(path: str) -> dict:
-    with urllib.request.urlopen(BASE + path, timeout=60) as r:
+    req = urllib.request.Request(BASE + path, headers=AUTH)
+    with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read())
 
 
@@ -33,7 +53,7 @@ def post(path: str, payload: dict) -> dict:
     req = urllib.request.Request(
         BASE + path,
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+        headers={**AUTH, "Content-Type": "application/json"},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=60) as r:
@@ -43,7 +63,10 @@ def post(path: str, payload: dict) -> dict:
 async def check_ws() -> None:
     import websockets
 
-    async with websockets.connect("ws://127.0.0.1:8000/ws") as ws:
+    # A WebSocket handshake cannot carry a header, so the token rides in the
+    # query string — the same form the dashboard's own socket uses.
+    url = "ws://127.0.0.1:8000/ws" + (f"?token={quote(_TOKEN)}" if _TOKEN else "")
+    async with websockets.connect(url) as ws:
         hello = json.loads(await ws.recv())
         assert hello.get("type") == "hello", hello
         assert hello.get("app") == "Neza", hello
@@ -166,7 +189,11 @@ def main() -> None:
 
     dash = get("/api/agents/dashboard")
     assert dash["mode"] == "PAPER"
-    assert len(dash["agents"]) == 6
+    # One card per role, checked against the enum rather than a literal: the
+    # dashboard gained the position manager (a 7th) and this line still said 6,
+    # so the smoke test failed here and never reached the checks below it.
+    roles = {agent["role"] for agent in dash["agents"]}
+    assert roles == {role.value for role in AgentRole}, roles
     assert len(dash["log"]) > 0
     print("agents dashboard: mode", dash["mode"], "| kill", dash["kill_switch"], "| agents", len(dash["agents"]), "| log", len(dash["log"]))
 

@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from .api.auth import ApiTokenMiddleware
 from .api.routes import agents, backtest, broker, markets, nodes, portfolio, system
 from .api.ws import router as ws_router
 from .config import get_settings
@@ -39,6 +40,17 @@ async def lifespan(app: FastAPI):
     from .logging_setup import configure_logging
 
     configure_logging(settings.log_level)
+    # Said once, at startup, because the answer is not visible from the
+    # dashboard: a served-from-uvicorn API is on the whole Wi-Fi, and whether it
+    # asks for a token is one line of .env that nobody re-reads.
+    if settings.api_token.strip():
+        logger.info("API token required on /api and /ws")
+    else:
+        logger.warning(
+            "API_TOKEN is not set: every /api route, including the ones that "
+            "place orders, answers anyone who can reach this host. Set "
+            "API_TOKEN in neza/.env to close it."
+        )
     from .db import init_db
 
     init_db()
@@ -175,6 +187,10 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    # Middleware added later wraps the ones before it, so the token guard goes
+    # on first and CORS ends up outermost — a browser preflight carries no
+    # credentials and has to be answered before the guard could refuse it.
+    app.add_middleware(ApiTokenMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,

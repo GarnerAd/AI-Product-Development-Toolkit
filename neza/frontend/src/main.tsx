@@ -1,6 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
+import AuthGate from './components/AuthGate'
 import { initTheme } from './lib/theme'
 import './index.css'
 
@@ -9,6 +10,10 @@ initTheme()
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    {/* The gate wraps the whole shell, so a locked dashboard opens no socket
+        and fires no request: nothing gets as far as demanding a token. */}
+    <AuthGate>
+      <App />
+    </AuthGate>
   </React.StrictMode>,
 )

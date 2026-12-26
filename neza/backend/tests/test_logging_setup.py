@@ -11,7 +11,7 @@ import logging
 
 import pytest
 
-from app.logging_setup import configure_logging
+from app.logging_setup import RedactTokenFilter, configure_logging
 
 
 @pytest.fixture
@@ -57,3 +57,53 @@ def test_uvicorn_loggers_are_left_alone(app_logger) -> None:
     configure_logging("INFO")
 
     assert list(uvicorn_logger.handlers) == handlers
+
+
+def test_the_ws_token_is_redacted_out_of_the_log(app_logger) -> None:
+    """uvicorn logs the URL it accepted, and the token travels in that URL.
+
+    A WebSocket upgrade cannot carry a header, so `/ws?token=...` is the only
+    form the dashboard can use — which put the secret in
+    `.logs/backend.supervisor.err.log`, the file people paste into a bug report.
+    """
+    configure_logging("INFO")
+    uvicorn_logger = logging.getLogger("uvicorn.error")
+    seen: list[str] = []
+
+    handler = logging.Handler()
+    handler.emit = lambda record: seen.append(record.getMessage())  # type: ignore[method-assign]
+    uvicorn_logger.addHandler(handler)
+    # uvicorn sets its own logger to INFO; outside uvicorn the level is
+    # inherited from root (WARNING) and the record would be dropped here.
+    level, uvicorn_logger.level = uvicorn_logger.level, logging.INFO
+    try:
+        # uvicorn's own template, arguments and all: the URL is an argument, so
+        # rewriting record.msg alone would leave the token in record.args.
+        uvicorn_logger.info(
+            '%s - "WebSocket %s" [accepted]', ("192.168.1.189", 51225), "/ws?token=s3cret-token"
+        )
+    finally:
+        uvicorn_logger.removeHandler(handler)
+        uvicorn_logger.setLevel(level)
+
+    assert seen
+    assert "s3cret-token" not in seen[-1]
+    assert "token=***" in seen[-1]
+    # Still a line worth reading: the host and the path survive.
+    assert "192.168.1.189" in seen[-1] and "WebSocket /ws" in seen[-1]
+
+
+def test_a_record_without_a_token_is_untouched(app_logger, capsys) -> None:
+    configure_logging("INFO")
+
+    logging.getLogger("app.scheduler.jobs").info("GET /api/system/meta -> 401")
+
+    assert "GET /api/system/meta -> 401" in capsys.readouterr().err
+
+
+def test_redaction_is_installed_once_across_restarts(app_logger) -> None:
+    configure_logging("INFO")
+    configure_logging("INFO")
+
+    installed = [f for f in logging.getLogger("uvicorn.error").filters if isinstance(f, RedactTokenFilter)]
+    assert len(installed) == 1

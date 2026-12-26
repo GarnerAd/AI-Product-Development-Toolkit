@@ -1,4 +1,4 @@
-.PHONY: install backend frontend app dev serve stop status test preflight supervise supervisor-status unsupervise
+.PHONY: install backend frontend app dev serve stop status test preflight token token-rotate supervise supervisor-status unsupervise
 
 PY ?= python3.11
 
@@ -40,6 +40,18 @@ serve:
 # trading. Places no orders and prints no secrets.
 preflight:
 	@cd backend && .venv/bin/python ../scripts/preflight_live.py
+
+# Print the token /api and /ws require, minting one into neza/.env if there is
+# none. Paste it into the dashboard's lock screen on each device. The API is
+# reachable from the whole Wi-Fi (`make app` / `make supervise` bind 0.0.0.0),
+# so this is what keeps the order-placing routes to yourself.
+token:
+	@python3 scripts/set_api_token.py
+
+# Replace it. Every unlocked device is signed out and asks again; the API has to
+# be restarted (`make supervise`, or re-run `make app`) to read the new value.
+token-rotate:
+	@python3 scripts/set_api_token.py --rotate
 
 # Supervise both servers with launchd: start at login, restart on crash, survive
 # the terminal. Use this instead of `serve` for anything that must stay up — the

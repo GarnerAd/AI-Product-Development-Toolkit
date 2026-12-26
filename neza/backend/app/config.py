@@ -30,6 +30,13 @@ class Settings(BaseSettings):
     # --- server --------------------------------------------------------
     api_host: str = "127.0.0.1"
     api_port: int = 8000
+    # Shared secret for /api and /ws. The server binds 0.0.0.0 so a phone can
+    # load the built dashboard from it, which also puts the order-placing routes
+    # on the Wi-Fi; this is what stands between the two. Empty means the API
+    # answers anyone (the pre-token behaviour) and the startup log warns about
+    # it. Generate one with `make token`, or:
+    #   python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+    api_token: str = ""
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     # The `app.*` logger tree. INFO is the level the loop's own diagnostics are
     # written at — a skipped tick, a re-armed stop, a dropped audit write — and

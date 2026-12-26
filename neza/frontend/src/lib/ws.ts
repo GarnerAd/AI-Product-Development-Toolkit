@@ -1,4 +1,5 @@
 import type { BrokerAccountView, BrokerPositionView, TickerChip } from './types'
+import { getToken } from './token'
 
 export type TickMessage = {
   type: 'tick'
@@ -72,7 +73,12 @@ export class MarketSocket {
   private open(): void {
     if (this.stopped || this.ws) return
     const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-    const ws = new WebSocket(`${proto}://${location.host}/ws`)
+    // The upgrade carries the token in the query string: the browser WebSocket
+    // API has no way to set a header on the handshake. Re-sent on every
+    // reconnect, so a rotated token takes effect on the next attempt.
+    const token = getToken()
+    const query = token ? `?token=${encodeURIComponent(token)}` : ''
+    const ws = new WebSocket(`${proto}://${location.host}/ws${query}`)
     this.ws = ws
 
     ws.onopen = () => {
