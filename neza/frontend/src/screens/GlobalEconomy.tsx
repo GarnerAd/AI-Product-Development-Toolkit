@@ -3,16 +3,20 @@ import { api } from '../lib/api'
 import { fmtNum } from '../lib/format'
 import { cv } from '../lib/theme'
 import type { EconomyIndicators, EconomyTrade } from '../lib/types'
+import { COUNTRY_SHAPES, GRATICULE, MAP_H, MAP_W, WORLD_LAND } from '../lib/worldMap'
 
 /** Region hues per spec: Asia blue, Europe amber, N. America teal, Africa
- *  orange, S. America magenta, Oceania purple. */
+ *  orange, S. America magenta, Oceania purple — except that purple is already
+ *  spoken for twice, so Oceania carries slate. It used to be `edge`, which is
+ *  the colour of the map's own land mass: Australia was painted in the
+ *  background. */
 const REGION = {
   Asia: { name: 'Asia', hue: 'rgb(var(--c-accent))' },
   Europe: { name: 'Europe', hue: 'rgb(var(--c-warn))' },
   'North America': { name: 'N. America', hue: 'rgb(var(--c-live))' },
   Africa: { name: 'Africa', hue: 'rgb(var(--c-pos))' },
   'South America': { name: 'S. America', hue: 'rgb(var(--c-allocation))' },
-  Oceania: { name: 'Oceania', hue: 'rgb(var(--c-edge))' },
+  Oceania: { name: 'Oceania', hue: 'rgb(var(--c-dim))' },
 } as const
 
 type Region = keyof typeof REGION
@@ -57,24 +61,6 @@ function fmtValue(value: number, unit: string): string {
 }
 
 
-/** Approximate country centroids for an equirectangular projection. */
-const LATLON: Record<string, { lon: number; lat: number }> = {
-  USA: { lon: -98, lat: 39 }, CAN: { lon: -106, lat: 56 }, MEX: { lon: -102, lat: 23 },
-  BRA: { lon: -52, lat: -10 }, ARG: { lon: -64, lat: -34 }, GBR: { lon: -2, lat: 54 },
-  DEU: { lon: 10, lat: 51 }, FRA: { lon: 2, lat: 47 }, RUS: { lon: 90, lat: 60 },
-  TUR: { lon: 35, lat: 39 }, EGY: { lon: 30, lat: 27 }, NGA: { lon: 8, lat: 10 },
-  ZAF: { lon: 25, lat: -29 }, SAU: { lon: 45, lat: 24 }, IND: { lon: 79, lat: 22 },
-  CHN: { lon: 104, lat: 35 }, JPN: { lon: 138, lat: 36 }, KOR: { lon: 128, lat: 36 },
-  IDN: { lon: 117, lat: -2 }, AUS: { lon: 134, lat: -25 },
-}
-
-const MAP_W = 1000
-const MAP_H = 500
-
-function project(lon: number, lat: number): { x: number; y: number } {
-  return { x: ((lon + 180) / 360) * MAP_W, y: ((90 - lat) / 180) * MAP_H }
-}
-
 /** Brightness across [min, max], 0..1: log-scaled while every value is positive
  *  (GDP spans six orders of magnitude), linear otherwise — a log of the
  *  negative current-account balances real data contains is NaN on the attribute. */
@@ -106,9 +92,6 @@ function WorldMap({
   const vals = data.filter((d) => d.value != null).map((d) => d.value as number)
   const min = vals.length ? Math.min(...vals) : 0
   const max = vals.length ? Math.max(...vals) : 0
-  // Bubble area follows magnitude: a current-account deficit is as large a
-  // movement as a surplus of the same size.
-  const span = Math.max(Math.abs(min), Math.abs(max)) || 1
 
   return (
     <div className="space-y-3">
@@ -117,43 +100,72 @@ function WorldMap({
           <span className="label text-[10px] uppercase tracking-widest text-dim">
             {meta.label} · {year}
           </span>
-          <span className="font-mono text-[10px] text-dim">bubble area ∝ value</span>
+          <span className="font-mono text-[10px] text-dim">shaded by value · click a country</span>
         </div>
 
         <svg viewBox={`0 0 ${MAP_W} ${MAP_H}`} className="w-full">
-          {/* graticule */}
-          {[-150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150].map((lon) => (
-            <line
-              key={`lon${lon}`}
-              x1={project(lon, -60).x} y1={0} x2={project(lon, 75).x} y2={MAP_H}
-              stroke={cv('edge', '0.3')} strokeWidth="0.5"
-            />
-          ))}
-          {[-60, -30, 0, 30, 60].map((lat) => (
-            <line
-              key={`lat${lat}`}
-              x1={10} y1={project(-170, lat).y} x2={MAP_W - 10} y2={project(170, lat).y}
-              stroke={cv('edge', '0.3')} strokeWidth="0.5"
-            />
-          ))}
+          <defs>
+            {/* A year the WEO does not report is hatched as absent, rather than
+                shaded as if it were the lowest value on the map. */}
+            <pattern
+              id="economy-nodata"
+              width="5"
+              height="5"
+              patternUnits="userSpaceOnUse"
+              patternTransform="rotate(45)"
+            >
+              <rect width="5" height="5" fill={cv('panel')} />
+              <line x1="0" y1="0" x2="0" y2="5" stroke={cv('dim')} strokeWidth="0.7" />
+            </pattern>
+          </defs>
+          <path d={GRATICULE} fill="none" stroke={cv('edge', '0.7')} strokeWidth="0.4" />
+          {/* The rest of the world, so the twenty countries sit somewhere real. */}
+          <path d={WORLD_LAND} fill={cv('edge', '0.45')} stroke={cv('edge')} strokeWidth="0.4" />
 
           {data.map((d) => {
-            const pos = LATLON[d.iso3]
-            if (!pos) return null
-            const { x, y } = project(pos.lon, pos.lat)
+            const shape = COUNTRY_SHAPES[d.iso3]
+            if (!shape) return null
             const v = d.value
-            const r = v == null ? 5 : 6 + Math.sqrt(Math.abs(v) / span) * 16
-            const opacity = v == null ? 0.18 : 0.35 + valueTier(v, min, max) * 0.6
-            const hue = REGION[d.region].hue
-            const ring = selected === d.iso3 ? cv('fg') : cv('panel')
+            const isSel = selected === d.iso3
+            const fill = v == null ? 'url(#economy-nodata)' : REGION[d.region].hue
+            const fillOpacity = v == null ? 1 : 0.3 + valueTier(v, min, max) * 0.65
             return (
-              <g key={d.iso3} onClick={() => onSelect(d.iso3)} className="cursor-pointer">
-                <circle cx={x} cy={y} r={r} fill={hue} opacity={opacity} stroke={ring} strokeWidth={selected === d.iso3 ? 1.5 : 0.5} />
+              <path
+                key={d.iso3}
+                d={shape.d}
+                fill={fill}
+                fillOpacity={fillOpacity}
+                stroke={isSel ? cv('fg') : cv('edge')}
+                strokeWidth={isSel ? 1.4 : 0.5}
+                className="cursor-pointer"
+                onClick={() => onSelect(d.iso3)}
+              >
                 <title>{`${d.name} · ${v == null ? 'no data' : fmtValue(v, unit)}`}</title>
-                <text x={x} y={y - r - 2} textAnchor="middle" fill={cv('dim')} fontSize="7" fontFamily="monospace">
-                  {d.iso3}
-                </text>
-              </g>
+              </path>
+            )
+          })}
+
+          {/* ISO3 inside the country's largest polygon, haloed so it reads over
+              any fill. Drawn last: a neighbour's shape must not cover a label. */}
+          {data.map((d) => {
+            const shape = COUNTRY_SHAPES[d.iso3]
+            if (!shape) return null
+            return (
+              <text
+                key={d.iso3}
+                x={shape.cx}
+                y={shape.cy + 2.5}
+                textAnchor="middle"
+                fontSize="7.5"
+                fontFamily="monospace"
+                fill={selected === d.iso3 ? cv('live') : cv('fg')}
+                stroke={cv('void')}
+                strokeWidth="2"
+                paintOrder="stroke"
+                className="pointer-events-none select-none"
+              >
+                {d.iso3}
+              </text>
             )
           })}
         </svg>
@@ -164,7 +176,7 @@ function WorldMap({
         <span className="label uppercase tracking-widest">Regions</span>
         {Object.values(REGION).map((r) => (
           <span key={r.name} className="flex items-center gap-1">
-            <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: r.hue }} />
+            <span className="inline-block h-2.5 w-2.5 rounded-sm" style={{ background: r.hue }} />
             {r.name}
           </span>
         ))}
@@ -172,7 +184,7 @@ function WorldMap({
           <span>low</span>
           <span className="inline-block h-2 w-16 rounded" style={{ background: `linear-gradient(90deg, ${cv('dim', '0.35')}, ${cv('fg')})` }} />
           <span>high</span>
-          <span>grey = no data</span>
+          <span className="ml-2">· hatched = no data</span>
         </span>
       </div>
     </div>
