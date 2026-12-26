@@ -109,6 +109,24 @@ def test_research_maps_profile_financials_and_extra_valuation(monkeypatch: pytes
     assert out["valuation"]["ev_ebitda"] == 21.4
 
 
+def test_a_successful_info_call_ends_the_rate_limit_escalation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`info` answering means Yahoo has forgiven the IP: back to base window."""
+    yahoo_throttle.mark_rate_limited(RuntimeError("YFRateLimitError: Too Many Requests"))
+    yahoo_throttle._cooldown_until = 0.0  # the window ran out
+    monkeypatch.setattr(equity_research, "_ticker", lambda sym, timeout=12.0: _StubTicker())
+
+    out = research("AAPL")
+
+    assert out["source"] == "yfinance"
+    assert not yahoo_throttle.needs_probe()
+    yahoo_throttle.mark_rate_limited(RuntimeError("YFRateLimitError: Too Many Requests"))
+    assert yahoo_throttle.remaining() == pytest.approx(
+        yahoo_throttle.COOLDOWN_SECONDS, abs=1.0
+    )
+
+
 def test_research_leaves_missing_fields_none(monkeypatch: pytest.MonkeyPatch) -> None:
     class _Bare:
         fast_info = None

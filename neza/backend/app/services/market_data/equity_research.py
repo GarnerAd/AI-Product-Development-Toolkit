@@ -179,6 +179,8 @@ def candles(symbol: str, period: str = "1y") -> dict:
         if bars:
             return {"symbol": sym, "candles": bars, "source": "alpaca"}
         return {"symbol": sym, "candles": [], "error": "no history"}
+    # Yahoo answered, so the rate-limit gate stops escalating its cool-down.
+    yahoo_throttle.record_success()
     out = []
     for ts, row in df.iterrows():
         vol = row.get("Volume")
@@ -366,6 +368,10 @@ def _research(symbol: str) -> dict:
         if fallback is not None:
             return fallback
         return {"symbol": sym, "source": "yfinance", "error": f"{type(exc).__name__}: {exc}"}
+
+    # `info` came back: Yahoo is answering this IP again, so the gate's
+    # escalating cool-down starts from the base window next time.
+    yahoo_throttle.record_success()
 
     def g(key, default=None):
         v = info.get(key)
@@ -699,6 +705,7 @@ def _filings(symbol: str) -> dict:
             _mark_rate_limited(exc)
         return {"symbol": sym, "filings": [], "error": f"{type(exc).__name__}: {exc}"}
 
+    yahoo_throttle.record_success()
     out = []
     for item in raw[:FILINGS_LIMIT]:
         if not isinstance(item, dict):

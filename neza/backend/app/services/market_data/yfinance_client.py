@@ -8,7 +8,6 @@ timeouts are not reliably applied to every internal call. Any failure raises
 from __future__ import annotations
 
 import logging
-import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -151,19 +150,19 @@ class YfClient:
         if waiting > 0:
             # Yahoo already refused this IP in the window; the caller's snapshot
             # is better than another 429 that would extend the cool-down.
-            self._log_cycle(tickers, sent=0, throttled=0)
+            self._log_cycle(tickers, sent=0, throttled=0, total=len(self._batches(tickers, False)))
             raise ProviderUnavailable(
                 f"yfinance cooling down after a Yahoo rate limit ({waiting:.0f}s left)"
             )
 
+        batches = self._batches(tickers, yahoo_throttle.needs_probe())
         merged: dict[str, pd.DataFrame] = {}
         errors: list[str] = []
         started = time.monotonic()
         sent = 0
         throttled = 0
-        for start in range(0, len(tickers), _BATCH_SIZE):
-            chunk = tickers[start : start + _BATCH_SIZE]
-            if start:
+        for index, chunk in enumerate(batches):
+            if index:
                 time.sleep(_CHUNK_PAUSE)
             sent += 1
             try:
@@ -181,13 +180,33 @@ class YfClient:
                 errors.append("deadline reached")
                 break
 
-        self._log_cycle(tickers, sent=sent, throttled=throttled)
+        self._log_cycle(tickers, sent=sent, throttled=throttled, total=len(batches))
         if not merged:
             raise ProviderUnavailable("; ".join(errors) or "yfinance returned no usable series")
+        # Real rows came back and nothing refused them: Yahoo is answering, so
+        # the gate stops escalating. Ignored while a cool-down is open, which is
+        # what a partly-refused batch leaves behind.
+        yahoo_throttle.record_success()
         return merged
 
     @staticmethod
-    def _log_cycle(tickers: list[str], sent: int, throttled: int) -> None:
+    def _batches(tickers: list[str], probe: bool) -> list[list[str]]:
+        """Split a request into chunks; recovering from a refusal, lead with one.
+
+        A single ticker is a single HTTP request whatever `threads` says, where a
+        full chunk is ten at once — and a burst is what renews a penalty rather
+        than lifting it. Only the first chunk is a probe; the rest of the batch
+        is asked for as usual.
+        """
+        if not tickers:
+            return []
+        first = 1 if probe and len(tickers) > 1 else _BATCH_SIZE
+        return [tickers[:first]] + [
+            tickers[start : start + _BATCH_SIZE] for start in range(first, len(tickers), _BATCH_SIZE)
+        ]
+
+    @staticmethod
+    def _log_cycle(tickers: list[str], sent: int, throttled: int, total: int) -> None:
         """One summary line per batch — what was asked of Yahoo and what it cost.
 
         A throttled cycle warns: that is the line an operator needs, and it
@@ -198,7 +217,7 @@ class YfClient:
         text = "yahoo: %d/%d chunk(s) sent for %d ticker(s), %d rate-limited, cooldown %s"
         args = (
             sent,
-            math.ceil(len(tickers) / _BATCH_SIZE),
+            total,
             len(tickers),
             throttled,
             f"{left:.0f}s left" if left > 0 else "off",

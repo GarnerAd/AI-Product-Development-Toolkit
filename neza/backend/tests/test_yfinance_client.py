@@ -225,6 +225,90 @@ def test_a_clean_batch_logs_one_summary_line_at_info(
     assert caplog.records[-1].levelname == "INFO"
 
 
+def test_each_window_that_ends_in_a_refusal_doubles_the_next_one() -> None:
+    """A flat window is re-armed by the knock at its end, so it has to grow."""
+    waits: list[float] = []
+    for _ in range(6):
+        yahoo_throttle._cooldown_until = 0.0  # the previous window ran out
+        yahoo_throttle.mark_rate_limited(YFRateLimitError("429"))
+        waits.append(yahoo_throttle.remaining())
+
+    base = yahoo_throttle.COOLDOWN_SECONDS
+    assert waits[:4] == [pytest.approx(base * 2**n, abs=1.0) for n in range(4)]
+    assert waits[-1] == pytest.approx(yahoo_throttle.MAX_COOLDOWN_SECONDS, abs=1.0)
+    assert waits == sorted(waits), "the wait only grows until it caps"
+
+
+def test_a_burst_inside_one_window_escalates_it_once() -> None:
+    """Three callers refused in the same second are one episode, not three."""
+    for _ in range(3):
+        yahoo_throttle.mark_rate_limited(YFRateLimitError("429"))
+
+    assert yahoo_throttle.remaining() == pytest.approx(yahoo_throttle.COOLDOWN_SECONDS, abs=1.0)
+
+    yahoo_throttle._cooldown_until = 0.0
+    yahoo_throttle.mark_rate_limited(YFRateLimitError("429"))
+    assert yahoo_throttle.remaining() == pytest.approx(
+        2 * yahoo_throttle.COOLDOWN_SECONDS, abs=1.0
+    )
+
+
+def test_a_success_puts_the_escalation_back_at_the_base_window() -> None:
+    yahoo_throttle.mark_rate_limited(YFRateLimitError("429"))
+    yahoo_throttle.mark_rate_limited(YFRateLimitError("429"))
+    assert yahoo_throttle.in_cooldown()
+    assert not yahoo_throttle.needs_probe(), "nothing is sent while the gate is shut"
+
+    # The cool-down runs out: the IP has been quiet, so the next call probes.
+    yahoo_throttle._cooldown_until = 0.0
+    assert yahoo_throttle.needs_probe()
+
+    yahoo_throttle.record_success()
+    assert not yahoo_throttle.needs_probe()
+
+    yahoo_throttle.mark_rate_limited(YFRateLimitError("429"))
+    assert yahoo_throttle.remaining() == pytest.approx(yahoo_throttle.COOLDOWN_SECONDS, abs=1.0)
+
+
+def test_the_first_call_after_a_refusal_is_a_single_ticker_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovery leads with one request, not the ten a full chunk sends at once."""
+    client = YfClient()
+    seen: list[list[str]] = []
+
+    def chunk(tickers, period, interval, retries):
+        seen.append(list(tickers))
+        return {t: _frame() for t in tickers}
+
+    monkeypatch.setattr(client, "_history_chunk", chunk)
+    _record_sleeps(monkeypatch)
+    yahoo_throttle.mark_rate_limited(YFRateLimitError("429"))
+    yahoo_throttle._cooldown_until = 0.0  # the window ran out
+
+    client.history([f"S{i}" for i in range(25)])
+
+    assert [len(c) for c in seen] == [1, 10, 10, 4]
+    assert not yahoo_throttle.needs_probe(), "the probe was answered, so the batch is back to normal"
+
+
+def test_a_clean_batch_ends_the_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = YfClient()
+    monkeypatch.setattr(
+        client,
+        "_history_chunk",
+        lambda tickers, period, interval, retries: {t: _frame() for t in tickers},
+    )
+    _record_sleeps(monkeypatch)
+    yahoo_throttle.mark_rate_limited(YFRateLimitError("429"))
+    yahoo_throttle._cooldown_until = 0.0
+
+    client.history(["AAPL"])
+
+    yahoo_throttle.mark_rate_limited(YFRateLimitError("429"))
+    assert yahoo_throttle.remaining() == pytest.approx(yahoo_throttle.COOLDOWN_SECONDS, abs=1.0)
+
+
 def test_a_throttled_batch_logs_the_cool_down_once_at_warning(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
