@@ -1,4 +1,4 @@
-.PHONY: install backend frontend dev serve stop status test preflight supervise supervisor-status unsupervise
+.PHONY: install backend frontend app dev serve stop status test preflight supervise supervisor-status unsupervise
 
 PY ?= python3.11
 
@@ -6,20 +6,28 @@ install:
 	@./scripts/bootstrap.sh
 
 # Run the FastAPI server (auto-reload) on :8000.
-# `--host ::` binds dual-stack so http://localhost:8000 and http://127.0.0.1:8000
-# both work; uvicorn's default 127.0.0.1 is IPv4-only and fails on macOS, where
-# `localhost` resolves to ::1 first.
+# `--host 0.0.0.0`, not uvicorn's default 127.0.0.1 and not `::`: on macOS
+# uvicorn leaves IPV6_V6ONLY set, so `::` answers on ::1 only and refuses the
+# IPv4 that Vite's proxy (http://127.0.0.1:8000) and a phone on the LAN use.
 backend:
-	@cd backend && .venv/bin/uvicorn app.main:app --reload --host :: --port 8000
+	@cd backend && .venv/bin/uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
 # Run the Vite dev server on :5173
 frontend:
 	@cd frontend && npm run dev
 
+# Build the dashboard and serve it from the API itself on :8000 — one origin,
+# one process, no proxy. Use this from a phone: the dev server's ~66 module
+# requests plus a proxied WebSocket upgrade exceed what iOS Safari will hold
+# open, which leaves the phone on OFFLINE while the page still renders.
+app:
+	@cd frontend && npm run build
+	@cd backend && .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+
 # Run both. Backend is backgrounded; Ctrl-C stops the frontend and backend.
 dev:
 	@trap 'kill 0' INT TERM EXIT; \
-	(cd backend && .venv/bin/uvicorn app.main:app --reload --host :: --port 8000) & \
+	(cd backend && .venv/bin/uvicorn app.main:app --reload --host 0.0.0.0 --port 8000) & \
 	cd frontend && npm run dev
 
 # Run both in the background, detached from this shell (survives the terminal).

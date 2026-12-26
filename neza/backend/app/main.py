@@ -11,9 +11,12 @@ import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from .api.routes import agents, backtest, broker, markets, nodes, portfolio, system
 from .api.ws import router as ws_router
@@ -31,6 +34,11 @@ async def lifespan(app: FastAPI):
     """
     settings = get_settings()
     app.state.settings = settings
+    # Before anything else logs: until a handler exists, every record below
+    # WARNING is dropped, which is why a silent scheduler could stay silent.
+    from .logging_setup import configure_logging
+
+    configure_logging(settings.log_level)
     from .db import init_db
 
     init_db()
@@ -102,7 +110,10 @@ async def lifespan(app: FastAPI):
             logger.info(
                 "Broker connected: %s, mode=%s, equity=%s",
                 broker.name,
-                settings.trading_mode,
+                # The switch, not TRADING_MODE: TRADING_MODE=LIVE only permits
+                # live routing. Logging it as the current mode reads as if real
+                # money were at risk while every order goes to the paper host.
+                "LIVE" if getattr(app.state, "live_trading_enabled", False) else "PAPER",
                 account.equity,
             )
         except Exception as exc:
@@ -181,7 +192,49 @@ def create_app() -> FastAPI:
     app.include_router(nodes.router, prefix="/api/nodes", tags=["nodes"])
     app.include_router(ws_router)
 
+    _mount_frontend(app)
+
     return app
+
+
+# Built dashboard (`npm run build` → frontend/dist). In development Vite serves
+# the source on :5173 and proxies /api + /ws here: 66 unbundled module requests
+# plus a WebSocket upgrade through a proxy. A phone cannot hold that — iOS
+# Safari caps at six connections per host, so the /ws upgrade queues behind the
+# module fetches and the dashboard shows OFFLINE while the page still renders.
+# Serving the bundle from this process leaves the phone one origin, three
+# requests and a WebSocket straight into uvicorn.
+FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+def _mount_frontend(app: FastAPI) -> None:
+    """Serve the built dashboard when there is one; stay API-only otherwise.
+
+    Registered last, so /api/**, /ws, /docs and /openapi.json keep resolving to
+    their own routes. The catch-all exists for client-side routes (and any
+    asset fetched by a bare path), never to answer an unknown API call.
+    """
+    index = FRONTEND_DIST / "index.html"
+    if not index.is_file():
+        logger.info("frontend/dist not built — serving the API only")
+        return
+
+    root = FRONTEND_DIST.resolve()
+    assets = root / "assets"
+    if assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def spa(full_path: str) -> FileResponse:
+        if full_path.startswith(("api/", "ws")):
+            raise HTTPException(status_code=404, detail="Not Found")
+        if full_path:
+            candidate = (root / full_path).resolve()
+            # A real file wins over the fallback, but a traversal attempt
+            # (`../.env`) is just another unknown path.
+            if candidate.is_relative_to(root) and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(index)
 
 
 app = create_app()

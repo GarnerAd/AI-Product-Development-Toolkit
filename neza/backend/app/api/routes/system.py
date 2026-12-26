@@ -1,6 +1,9 @@
-"""System endpoints: health, meta, broker status, live-trading switch, and live session indicators."""
+"""System endpoints: health, meta, broker and scheduler status, live-trading
+switch, and live session indicators."""
 from __future__ import annotations
 
+import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -13,12 +16,72 @@ from ...services.llm.deepseek import llm_status
 from ...services.live_guard import live_blockers, live_authorized, live_host_problem
 from ...services.market_data.provider import get_provider
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
+
+# How long the account snapshot behind `/broker/health` may age before the
+# endpoint re-reads it from the broker.
+_ACCOUNT_TTL = 15.0
+
+
+def _fresh_account(state, broker) -> tuple[dict | None, float | None]:
+    """Keep the account snapshot behind `/broker/health` honest.
+
+    `broker_checked_at` used to be written once, in the lifespan, and never
+    again: the endpoint reported "checked 9 hours ago" next to an account the
+    dashboard had refreshed a second earlier. Re-read the account once the
+    snapshot has aged out; a broker that cannot answer leaves the last known
+    values and their timestamp in place rather than inventing a fresh one.
+    """
+    account = getattr(state, "broker_account", None)
+    checked_at = getattr(state, "broker_checked_at", None)
+    if broker is None or not getattr(broker, "is_available", lambda: False)():
+        return account, checked_at
+    now = time.time()
+    if checked_at is not None and now - checked_at < _ACCOUNT_TTL:
+        return account, checked_at
+    try:
+        fresh = broker.get_account()
+    except Exception:  # noqa: BLE001 — a health line must never fail the screen
+        logger.warning("broker account refresh failed; serving the last check", exc_info=True)
+        return account, checked_at
+    snapshot = {
+        "cash": fresh.cash,
+        "equity": fresh.equity,
+        "buying_power": fresh.buying_power,
+    }
+    state.broker_account = snapshot
+    state.broker_checked_at = now
+    return snapshot, now
 
 
 @router.get("/health")
 def health() -> dict:
     return {"status": "ok", "app": get_settings().app_name}
+
+
+@router.get("/scheduler")
+def scheduler_status(request: Request) -> dict:
+    """What the scheduler is registered to run, and what its ticks have done.
+
+    The 15-minute loop stopped completing cycles for nine hours and there was
+    nothing to look at: no failing job, no missed-run warning, no row. This
+    route is the missing reading — the next fire time for every job, and the
+    run/skip/failure counts for the ticks that can place orders.
+    """
+    from ...scheduler import ticks as tick_stats
+
+    settings = get_settings()
+    scheduler = getattr(request.app.state, "scheduler", None)
+    return {
+        "enabled": bool(settings.enable_scheduler),
+        "loop_interval_minutes": settings.loop_interval_minutes,
+        "exit_interval_minutes": settings.exit_interval_minutes,
+        "loop_market_hours_only": settings.loop_market_hours_only,
+        "jobs": scheduler.jobs() if scheduler is not None else [],
+        "ticks": tick_stats.snapshot(),
+    }
 
 
 @router.get("/broker/health")
@@ -28,6 +91,7 @@ def broker_health(request: Request) -> dict:
     broker = getattr(state, "broker", None)
     stream = getattr(state, "stream", None)
     market_data_stream = getattr(state, "market_data_stream", None)
+    account, checked_at = _fresh_account(state, broker)
     return {
         "broker": broker.name if broker else None,
         "available": broker.is_available() if broker else False,
@@ -38,9 +102,10 @@ def broker_health(request: Request) -> dict:
         "stream_venue": getattr(stream, "venue", None),
         "stream_error": getattr(stream, "last_error", None),
         "live_trading_enabled": getattr(state, "live_trading_enabled", False),
-        "mode": get_settings().trading_mode,
-        "account": getattr(state, "broker_account", None),
-        "last_checked_at": getattr(state, "broker_checked_at", None),
+        # Same value /meta reports: the switch, not the permission.
+        "mode": "LIVE" if getattr(state, "live_trading_enabled", False) else "PAPER",
+        "account": account,
+        "last_checked_at": checked_at,
         "market_data": {
             "connected": market_data_stream.is_connected if market_data_stream else False,
             "feed": market_data_stream.feed if market_data_stream else None,
@@ -159,13 +224,17 @@ async def live_trading_toggle(request: Request, body: dict[str, Any]) -> dict:
 
 
 @router.get("/meta")
-def meta() -> dict:
+def meta(request: Request) -> dict:
     s = get_settings()
     return {
         "app_name": s.app_name,
         "version": s.app_version,
         "environment": s.environment,
-        "mode": s.trading_mode,
+        # The runtime switch, not TRADING_MODE: TRADING_MODE=LIVE only says the
+        # install is allowed to trade live, and reporting that as the current
+        # mode tells an operator watching from a phone that real money is on
+        # play while every order is still routed to the paper host.
+        "mode": "LIVE" if getattr(request.app.state, "live_trading_enabled", False) else "PAPER",
     }
 
 

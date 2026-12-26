@@ -19,10 +19,22 @@ Two agents because the two processes fail differently:
     uvicorn's reloader parent/child split makes KeepAlive and PID tracking lie.
   * com.neza.frontend  — the Vite dev server for the dashboard.
 
-The backend binds 127.0.0.1 only. It can place orders and flip the live-trading
-flag, so it has no business answering on the LAN. Vite proxies `/api` server
-side, so a dashboard opened from another machine still works through :5173 while
-the order-placing API stays off the network.
+The backend binds 0.0.0.0 and serves the built dashboard itself, so a phone on
+the same Wi-Fi opens http://<mac-ip>:8000 and gets HTML, /api and /ws from one
+origin with no Vite proxy in the path. That proxy is what a phone cannot get
+through: iOS Safari allows six connections per host, and the dev server needs
+~66 unbundled module requests plus a WebSocket upgrade before the stream will
+ever open.
+
+0.0.0.0 rather than `::`: uvicorn leaves IPV6_V6ONLY at the macOS default, so
+`--host ::` answers on ::1 and refuses every IPv4 connection — including the
+phone's, and including Vite's proxy target (http://127.0.0.1:8000).
+
+This is not a new exposure. Vite proxies every /api call server side, POSTs
+included, so the order-placing API and the live-trading flag were already
+reachable from the LAN through :5173 — the loopback bind never isolated them.
+The same trust assumption applies: anything on this Wi-Fi can trade until the
+API requires a token.
 """
 from __future__ import annotations
 
@@ -73,9 +85,10 @@ def render(kind: str) -> dict:
             "-m",
             "uvicorn",
             "app.main:app",
-            # Loopback: the API can move money, so it is not exposed to the LAN.
+            # IPv4 wildcard: loopback for the Mac, the LAN address for the phone,
+            # and the host Vite's proxy targets. `::` would be IPv6-only here.
             "--host",
-            "127.0.0.1",
+            "0.0.0.0",
             "--port",
             "8000",
         ]

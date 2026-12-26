@@ -48,8 +48,36 @@ macro, quant lab), **ECON** (global economy) and **SOV** (sovereign bonds).
 The RSCH **Options** tab is the read-only chain:
 `GET /api/markets/options/chain/{underlying}` returns each expiry's calls and
 puts against the same strikes with bid, ask, last and volume, parsed out of
-Alpaca's option snapshots (60 s cache, 10 pages of 50 max). Options order
-placement is not wired yet.
+Alpaca's option snapshots (60 s cache, 10 pages of 50 max).
+
+The loop also **trades** long options. When an idea's holding period fits 7–45
+days the strategy marks it `instrument="option"`, the selector picks a contract
+inside the premium, spread and open-interest caps — at the expiry nearest the
+idea's holding period (a 30-day thesis buys a contract that outlives the 30
+days, not the front week, and falls back to the nearest shorter one only when
+nothing further out quotes and fits) — the risk gate approves it in
+whole contracts, and the position manager owns every exit in-loop: a −50%
+premium stop and a +1R bank (a 50% gain on the debit) are checked on each
+cycle, nothing rests at the venue, and a contract is closed at least two days
+before expiry. A dedicated **exit tick** (`EXIT_INTERVAL_MINUTES`, default 1)
+re-marks the book every minute, so the premium is read far more often than
+the 15-minute loop cycle while the entry search stays where it is.
+An option idea is also picked in **its own lane**: it wins the cycle on whether
+a contract exists inside its own premium budget and the selector's caps, not on
+the confidence of the share trade it would otherwise be ranked against. That
+matters because confidence is the gate's score for a share trade, and the rule
+that wins this tape is a 5-day RSI reversal, which never asks for a contract —
+ranked on that number alone every idea that did ask for one was the runner-up
+and the option path stayed dark. An idea whose chain offers nothing falls back
+to its underlying, and the rationale says which lane decided.
+`OPTIONS_ENABLED` and `RiskLimits.options_enabled` both gate it. The money caps
+are settings as well: `OPTIONS_MAX_PREMIUM_PCT` (default 0.02 — the debit at
+risk on one idea) and `OPTIONS_MAX_EXPOSURE_PCT` (default 0.10 — total premium
+the book may carry) feed `RiskLimits` in both the risk gate and the manual-order
+gate. They matter because the budget is a *share of NAV*: 2% of a $900 account
+is $18, which is under the price of every listed contract in the watchlist, so
+a small book needs the cap raised (or more cash) before the sleeve can trade
+anything.
 
 ## Quick start
 
@@ -73,12 +101,40 @@ Open http://localhost:5173 — the dark terminal shell loads with mock data
 
 Backend API docs live at http://127.0.0.1:8000/docs.
 
-Both dev servers bind **dual-stack** (`::`), so `http://localhost:5173`,
-`http://127.0.0.1:5173` and `http://[::1]:5173` all resolve — macOS resolves
-`localhost` to `::1` first, so an IPv4-only bind makes the documented URL hang.
-Because the wildcard address is used, the servers are also reachable from your
-LAN; set `server.host` in `frontend/vite.config.ts` (and drop `--host ::` from
-the `Makefile`) to `127.0.0.1` if you want loopback only.
+Both dev servers bind a wildcard address, so the documented URLs and the LAN
+address all answer: Vite on `::` (Node makes that dual-stack) and uvicorn on
+`0.0.0.0`. Not `--host ::` for uvicorn — it leaves `IPV6_V6ONLY` at the macOS
+default, so it answers on `::1` and refuses IPv4, which is both Vite's proxy
+target (`http://127.0.0.1:8000`) and the address a phone dials. Set
+`server.host` in `frontend/vite.config.ts` to `127.0.0.1` if you want loopback
+only.
+
+### From your phone
+
+Phones do not survive the dev server. iOS Safari allows six connections per
+host; Vite in dev mode needs ~66 unbundled module requests plus a proxied
+WebSocket upgrade, so `/ws` never gets to stay open and the header reads
+**OFFLINE** while the page itself renders. The browser's HTTP view of the API
+still works, which is what makes it look like a server fault.
+
+The backend serves the built dashboard itself, so the phone gets HTML, `/api`
+and `/ws` from one origin with no proxy in the path:
+
+```bash
+make app                 # build frontend/dist, then serve it from :8000
+# or, when the backend is supervised (it picks up dist/ on restart):
+(cd frontend && npm run build) && make supervise
+```
+
+Then open `http://<mac-ip>:8000` on the phone (System Settings → Network for
+the address; it is the same host:port Vite proxies to). In Safari rather than an
+in-app browser, and note plain HTTP is a non-secure context: the wake lock in
+`lib/wakeLock.ts` cannot engage, so expect the stream to stop when the screen
+locks — HTTPS (Caddy, or `tailscale serve`) is what fixes that.
+
+The API has no authentication yet, so anything on the same Wi-Fi can reach it and
+trade. That was already true through Vite's proxy; it is not new, and a token is
+the fix.
 
 ### Keep it running (supervised)
 
@@ -101,10 +157,12 @@ make unsupervise         # stop and remove the agents
   tick times rather than preserving them.
 - The backend runs **without `--reload`**: a supervised process must not restart
   mid-cycle because a file changed. Edit code, then `make supervise` again.
-- The backend binds `127.0.0.1:8000` only. It can place orders and flip the
-  live-trading flag, so it is not exposed to the LAN. Vite proxies `/api` server
-  side, so a dashboard opened from another machine still works through :5173.
-  Consequence: use `http://127.0.0.1:8000/docs`, not `localhost:8000`.
+- The backend binds `0.0.0.0:8000` and serves the built dashboard, which is what
+  lets a phone on the LAN open `http://<mac-ip>:8000` with `/api` and `/ws` on
+  the same origin (see *From your phone*). It can place orders and flip the
+  live-trading flag, so that address is reachable from your network — as it
+  already was through Vite's proxy on :5173. Uses `http://127.0.0.1:8000/docs`,
+  not `localhost:8000`.
 - Logs: `.logs/backend.supervisor.log` / `.err.log`, `.logs/vite.supervisor.*`.
 - Plists are rendered from this checkout (absolute paths) into
   `~/Library/LaunchAgents/`; nothing about your home directory is committed.

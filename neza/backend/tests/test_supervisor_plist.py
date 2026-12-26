@@ -1,8 +1,9 @@
 """The launchd plists are config, so the dangerous settings get a test.
 
-A plist that quietly re-enables `--reload`, or binds the order-placing API to
-0.0.0.0, or points at a relative directory, would still "work" — it would just
-supervise the wrong thing. These assertions run without touching launchd.
+A plist that quietly re-enables `--reload`, or binds the order-placing API to an
+address nobody meant, or points at a relative directory, would still "work" — it
+would just supervise the wrong thing. These assertions run without touching
+launchd.
 """
 from __future__ import annotations
 
@@ -40,11 +41,21 @@ def test_backend_never_runs_with_reload():
     assert "--reload" not in args
 
 
-def test_backend_binds_loopback_only():
-    """The API can place orders; it must not answer on the LAN."""
+def test_backend_answers_on_the_lan_so_a_phone_can_reach_the_dashboard():
+    """0.0.0.0: loopback for the Mac, the LAN address for the phone.
+
+    This used to assert 127.0.0.1, on the theory that Vite's proxy kept the API
+    off the network. It never did — Vite forwards every /api call, POSTs
+    included, so the order-placing API was already LAN-reachable on :5173 — and
+    it is the same proxy a phone cannot hold open. Serving the built dashboard
+    from uvicorn is what fixes that, and it needs an address the phone can dial.
+
+    Not `::`: uvicorn leaves IPV6_V6ONLY at the macOS default, so `--host ::`
+    answers on ::1 and refuses IPv4 — the phone, and Vite's 127.0.0.1 target too.
+    """
     args = _plist("backend")["ProgramArguments"]
     host = args[args.index("--host") + 1]
-    assert host == "127.0.0.1"
+    assert host == "0.0.0.0"
 
 
 def test_paths_are_absolute_and_exist():
