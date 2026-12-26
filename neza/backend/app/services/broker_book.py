@@ -17,6 +17,7 @@ import threading
 import time
 
 from ..brokers.base import BrokerUnavailable, get_broker
+from ..schemas.agent import CONTRACT_MULTIPLIER, is_option_symbol
 from ..schemas.broker import AccountView, OrderView, PositionView
 from .market_data.alpaca_stream import get_live_quote_cache
 
@@ -48,19 +49,26 @@ def _build_snapshot() -> dict:
     for pos in positions:
         if not pos.quantity:
             continue
+        # The venue quotes a contract per share but values the position in
+        # dollars: 100 shares' worth per contract. Every per-contract figure
+        # below multiplies by this, and the share side multiplies by 1.
+        multiplier = CONTRACT_MULTIPLIER if is_option_symbol(pos.symbol) else 1.0
         quote = quotes.get(pos.symbol.upper())
         if quote is not None:
             last_price = quote.price
             source = "live"
         else:
             # No streamed print for this symbol yet: fall back to the broker's
-            # own valuation rather than inventing a price.
-            last_price = pos.market_value / pos.quantity
+            # own valuation rather than inventing a price. The dividing out of
+            # the multiplier is what keeps `last_price` on the same per-share
+            # basis as `avg_entry_price` — without it a contract's P/L came out
+            # a hundred times too large, and always positive.
+            last_price = pos.market_value / (pos.quantity * multiplier)
             source = "broker"
 
-        market_value = last_price * pos.quantity
-        cost_basis = pos.avg_entry_price * abs(pos.quantity)
-        unrealized_pl = (last_price - pos.avg_entry_price) * pos.quantity
+        market_value = last_price * pos.quantity * multiplier
+        cost_basis = pos.avg_entry_price * abs(pos.quantity) * multiplier
+        unrealized_pl = (last_price - pos.avg_entry_price) * pos.quantity * multiplier
         views.append(
             PositionView(
                 symbol=pos.symbol,

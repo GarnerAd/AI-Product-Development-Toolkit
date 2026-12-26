@@ -5,6 +5,11 @@ Closing the position does not cancel it: the leftover will sit at the broker
 trying to sell something that no longer exists, and on a venue that allows it,
 could open a short. Every path that can flatten a position has to tidy up —
 the agent selling out, and the manual ticket.
+
+This works off what the venue reports as open, not off what we believe we
+placed, so it is instrument-agnostic by construction: an option contract has no
+resting legs (both brokers refuse to place one), the sweep finds nothing to
+cancel, and an OCC symbol compares equal to itself through `bare_symbol`.
 """
 from __future__ import annotations
 
@@ -13,6 +18,14 @@ import logging
 from ..brokers.base import Broker, BrokerUnavailable
 
 logger = logging.getLogger(__name__)
+
+# Below this a quantity is residue, not a position. A fully sold crypto position
+# can leave exactly 1e-09 behind, and Alpaca's qty field truncates to eight
+# decimals, so an order for it is sent as "0" and answered 422 "qty must be > 0".
+# It is small enough to be nothing and, on a strict `<`, large enough to look
+# held: every caller compares against this one value, inclusively, so no two of
+# them disagree about whether dust exists.
+DUST_QTY = 1e-9
 
 # Alpaca supports `stop` for some asset classes and `stop_limit` for crypto;
 # both are protective legs we may have placed.
@@ -36,7 +49,37 @@ def position_is_closed(broker: Broker, symbol: str) -> bool:
         return False
     bare = bare_symbol(symbol)
     return not any(
-        bare_symbol(p.symbol) == bare and abs(p.quantity) > 1e-9 for p in positions
+        bare_symbol(p.symbol) == bare and abs(p.quantity) > DUST_QTY for p in positions
+    )
+
+
+def working_close_coverage(broker: Broker, symbol: str) -> float | None:
+    """Quantity of *market* closing orders working for `symbol`; None if unknown.
+
+    A market sell is an unconditional exit: a position with one covering it is
+    already on its way out, whatever the fill has not yet shown. A limit sell is
+    not — that is the take-profit, and it leaves the whole downside open, so it
+    must never count here.
+
+    This is the question both the close button and the manager have to ask.
+    Alpaca holds every share a resting sell covers, so while an exit is working
+    the venue answers a second sell — or a stop for the same shares — with 403
+    "insufficient qty available for order". Four positions logged exactly that
+    once a minute for an hour and a half after the operator closed them while
+    the market was shut.
+    """
+    try:
+        orders = broker.get_orders(status="open", limit=200)
+    except BrokerUnavailable:
+        return None
+    except Exception:  # noqa: BLE001 — an unreadable book is not a known exit
+        logger.warning("could not list open orders while looking for a working close", exc_info=True)
+        return None
+    bare = bare_symbol(symbol)
+    return sum(
+        float(getattr(order, "quantity", 0.0) or 0.0)
+        for order in orders
+        if bare_symbol(order.symbol) == bare and order.type == "market" and order.side == "sell"
     )
 
 

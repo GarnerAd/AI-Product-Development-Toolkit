@@ -26,8 +26,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+
+from ..schemas.agent import (
+    DEFAULT_OPTION_MAX_CONTRACTS,
+    DEFAULT_OPTION_PREMIUM_PCT,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +65,29 @@ TRAIL_R_MULT = 1.5
 PARTIAL_AT_R = 1.0
 PARTIAL_FRACTION = 0.5
 
+# --- options ----------------------------------------------------------------
+# A long option has nowhere to put a stop order and nothing to trail: the debit
+# is the whole loss, so 1R *is* the premium paid. What the plan still needs is
+# where to take the loss while there is still something left (−50% of the
+# debit, the conventional long-premium stop), where to bank the winner, and how
+# to keep the rest of it. The ladder is the share ladder read in premium:
+#   −50% of the debit  → the stop (checked every cycle, nothing rests)
+#   +50% of the debit  → +1R: bank half the contracts (or the only one) and
+#                        move the stop on the remainder to the debit, so what
+#                        is left can only be given back as a winner
+#   +100% of the debit → the target: close the remainder at the market
+# 1R is half the debit, so +1R is a 50% gain and the target is 2R against a
+# half-debit stop — the same arithmetic the share plan uses.
+OPTION_STOP_R = 0.5
+OPTION_TARGET_R = 1.0
+# A premium moves fast: 10% of the debit in a day is unremarkable. This is only
+# the display/scale number for the plan's `atr` field — no stop is placed off it.
+OPTION_DAILY_MOVE = 0.10
+# Exit at least this many days before expiry. Alpaca auto-exercises anything
+# that finishes in the money by a cent, and a short-dated contract that is
+# still open on expiry day is a stock position nobody chose.
+EXPIRY_BUFFER_DAYS = 2
+
 _FLAG_PREFIX = "exit_plan:"
 
 
@@ -85,6 +114,11 @@ class ExitPlan:
     peak: float | None = None     # best price since entry, for the trail
     news_score: float | None = None
     history: list[str] = field(default_factory=list)
+    # "equity" | "crypto" | "option". An option plan is in *dollars per
+    # contract* throughout (entry = the debit), which is the one thing the
+    # manager must not confuse with a share price.
+    instrument: str = "equity"
+    expiry: str | None = None    # ISO date; options only — the hard deadline
 
     # --- derived values -------------------------------------------------
     @property
@@ -146,6 +180,21 @@ class ExitPlan:
         if self.partial_done or held <= 0:
             return 0.0
         return round(held * PARTIAL_FRACTION, 8)
+
+    def option_bank_quantity(self, held: float) -> float:
+        """Contracts to sell at +1R: half of them, and never a fraction of one.
+
+        A share can be halved to eight decimals; a contract cannot. Half the
+        position rounded down is the bank, and a single contract — the one size
+        with nothing to halve — is sold whole. The +1R rule says a trade that
+        has paid gets paid; a contract that is up a half cannot be scaled out of
+        one contract at a time.
+        """
+        if self.partial_done or held <= 0:
+            return 0.0
+        whole = float(math.floor(held))
+        half = math.floor(whole * PARTIAL_FRACTION)
+        return float(half) if half > 0 else whole
 
 
 def daily_move(symbol: str, price: float, lookback: int = 20) -> float:
@@ -240,6 +289,82 @@ def build(
     )
 
 
+def option_premium_budget(
+    *,
+    nav: float,
+    confidence: float,
+    premium_pct: float = DEFAULT_OPTION_PREMIUM_PCT,
+    target_weight: float = 1.0,
+) -> float:
+    """The most premium one option idea may risk, in dollars.
+
+    Shared by the selector's cost cap and by `build_option` so that the two can
+    never disagree: a contract above this cannot be bought even once, and sizing
+    divides exactly this number by the debit.
+    """
+    weight = min(max(float(target_weight), 0.0), 1.0)
+    conf = min(max(confidence, 0.0), 1.0)
+    return max(nav, 0.0) * premium_pct * (0.6 + 0.4 * conf) * weight
+
+
+def build_option(
+    *,
+    contract: str,
+    cost: float,
+    nav: float,
+    confidence: float,
+    dte: int,
+    expiry: str | None = None,
+    strategy_id: str | None = None,
+    news_score: float | None = None,
+    now: datetime | None = None,
+    target_weight: float = 1.0,
+    premium_pct: float = DEFAULT_OPTION_PREMIUM_PCT,
+    max_contracts: int = DEFAULT_OPTION_MAX_CONTRACTS,
+) -> ExitPlan | None:
+    """Size a long-premium trade in whole contracts.
+
+    A contract is indivisible and its debit is the entire loss, so 1R is the
+    debit and the size is just "how many debits fit the premium budget". There
+    is no fractional contract to round to, so the answer floors — and when not
+    even one contract fits, there is no trade rather than a dust order.
+
+    `cost` is dollars per contract (premium × 100), and every number on the
+    returned plan is in the same unit: entry = the debit, stop = −50% of it,
+    target = a double.
+    """
+    if cost <= 0 or nav <= 0:
+        return None
+    budget = option_premium_budget(
+        nav=nav, confidence=confidence, premium_pct=premium_pct, target_weight=target_weight
+    )
+    quantity = min(float(math.floor(budget / cost)), float(max(1, max_contracts)))
+    if quantity <= 0:
+        return None
+
+    risk_per_unit = cost * OPTION_STOP_R
+    stop = round(cost - risk_per_unit, 4)
+    target = round(cost + OPTION_TARGET_R * cost, 4)
+    hold_days = max(int(dte) - EXPIRY_BUFFER_DAYS, 1)
+    return ExitPlan(
+        symbol=contract,
+        side="buy",
+        entry=round(cost, 4),
+        stop=stop,
+        target=target,
+        atr=round(cost * OPTION_DAILY_MOVE, 6),
+        risk_per_unit=round(risk_per_unit, 6),
+        quantity=quantity,
+        opened_at=(now or datetime.now(timezone.utc)).isoformat(),
+        strategy_id=strategy_id,
+        max_hold_days=hold_days,
+        peak=round(cost, 4),
+        news_score=news_score,
+        instrument="option",
+        expiry=expiry,
+    )
+
+
 # --- persistence ------------------------------------------------------------
 
 def save(plan: ExitPlan) -> None:
@@ -306,7 +431,18 @@ def list_plans() -> list[dict]:
 
 
 def record(plan: ExitPlan, note: str) -> None:
-    """Append to the plan's own audit trail, newest last, bounded."""
+    """Append to the plan's own audit trail, newest last, bounded.
+
+    A note that repeats the one before it is not appended. Alpaca refuses a GTC
+    stop on a fractional position, so the manager's `day` stop is dropped by the
+    venue overnight and re-armed on every tick; each re-arm wrote the same
+    sentence, and the eight-line trail was nothing but that sentence — the bank,
+    the trail and the breakeven move it used to show were pushed out within a
+    couple of hours. The `history` field is a record of what *changed*, so a run
+    of identical lines collapses to its first.
+    """
+    if plan.history and plan.history[-1].split(" ", 1)[-1] == note:
+        return
     stamp = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
     plan.history = (plan.history + [f"{stamp} {note}"])[-8:]
 

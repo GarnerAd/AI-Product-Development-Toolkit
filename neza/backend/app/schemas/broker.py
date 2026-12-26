@@ -69,6 +69,18 @@ class OrderRequest(BaseModel):
     override: bool = False
 
 
+class CloseRequest(BaseModel):
+    """Which position to flatten.
+
+    A body rather than a path segment because a crypto pair carries a slash:
+    the ASGI server decodes `%2F` before routing, so `DOGE/USD` — and even its
+    escaped form — cannot match a `{symbol}` segment. Either convention is
+    accepted here; the route matches on the bare symbol.
+    """
+
+    symbol: str
+
+
 class GateReport(BaseModel):
     """What the gate found. `blockers` cannot be overridden; `warnings` can."""
 

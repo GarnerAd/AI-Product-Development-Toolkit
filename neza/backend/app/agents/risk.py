@@ -9,7 +9,18 @@ from __future__ import annotations
 
 import math
 
-from ..schemas.agent import AgentRole, RiskContext, RiskDecision, RiskLimits, Side, TradeDecision
+from ..config import option_limit_overrides
+from ..schemas.agent import (
+    CONTRACT_MULTIPLIER,
+    AgentRole,
+    RiskContext,
+    RiskDecision,
+    RiskLimits,
+    Side,
+    TradeDecision,
+    is_option_symbol,
+    position_notional,
+)
 from .base import BaseAgent
 
 
@@ -18,7 +29,10 @@ class RiskAgent(BaseAgent):
 
     def __init__(self, limits: RiskLimits | None = None) -> None:
         super().__init__("RiskAgent")
-        self.limits = limits or RiskLimits()
+        # The option money caps come from the environment when no limits are
+        # handed in: a per-idea budget is a share of NAV, so on a small account
+        # the schema default can be smaller than one contract's debit.
+        self.limits = limits or RiskLimits(**option_limit_overrides())
 
     @staticmethod
     def _current_quantity(ctx: RiskContext, symbol: str) -> int:
@@ -35,7 +49,7 @@ class RiskAgent(BaseAgent):
                 continue
             if sector is not None and position.sector != sector:
                 continue
-            total += abs(position.quantity * position.price)
+            total += position_notional(position.symbol, position.quantity, position.price)
         return total
 
     def _deny(self, decision: TradeDecision, reason: str, *, halt: bool = False, halt_reason: str | None = None, details: dict | None = None) -> RiskDecision:
@@ -49,6 +63,8 @@ class RiskAgent(BaseAgent):
             target=decision.target,
             atr=decision.atr,
             risk_per_unit=decision.risk_per_unit,
+            instrument=decision.instrument,
+            option=decision.option,
             halt_trading=halt,
             halt_reason=halt_reason,
             details=details or {},
@@ -65,7 +81,10 @@ class RiskAgent(BaseAgent):
         """
         if "/" in symbol:
             return math.floor(raw * 1e8) / 1e8
-        return float(math.floor(raw))
+        # The epsilon absorbs float dust: a room of `3 × $5.55` divided by
+        # $5.55 can land a hair under 3, and flooring that to 2 would refuse a
+        # size that fits exactly (the contract cap, to the cent).
+        return float(math.floor(raw + 1e-9))
 
     @staticmethod
     def _negotiate(decision: TradeDecision, affordable_value: float, *, reason: str) -> RiskDecision:
@@ -89,6 +108,8 @@ class RiskAgent(BaseAgent):
             target=decision.target,
             atr=decision.atr,
             risk_per_unit=decision.risk_per_unit,
+            instrument=decision.instrument,
+            option=decision.option,
             details={
                 "negotiable": max_q > 0,
                 "max_quantity": max_q,
@@ -96,6 +117,192 @@ class RiskAgent(BaseAgent):
             },
         )
 
+
+    @staticmethod
+    def _option_premium_held(ctx: RiskContext, exclude: str | None = None) -> float:
+        """Premium already committed to option positions in the book.
+
+        A position's `price` is the venue's per-share premium — the same unit as
+        its `avg_entry_price` and the one the terminal shows — so the premium
+        the book has at risk is `quantity × price × 100`. Anything that is not
+        an OCC symbol is skipped: a share position is not option exposure,
+        whatever it was bought alongside.
+        """
+        total = 0.0
+        for position in ctx.positions:
+            if not is_option_symbol(position.symbol):
+                continue
+            if exclude is not None and position.symbol == exclude:
+                continue
+            total += position_notional(position.symbol, position.quantity, position.price)
+        return total
+
+    def _check_option(self, decision: TradeDecision, ctx: RiskContext, reasons: list[str], details: dict) -> RiskDecision:
+        """The gate for a long-premium option idea.
+
+        None of the share screens describe a contract: there is no listing-price
+        floor (a $0.80 premium is ordinary), the underlying's share volume says
+        nothing about the contract's liquidity (open interest does, and the
+        selector enforced it), and size is counted in whole contracts. What
+        does carry over is the money. The debit *is* the risk — a long option
+        cannot lose more than it cost — so the premium and exposure caps are
+        measured in debit dollars, and that is what a partial approval
+        negotiates down by.
+
+        Fails closed throughout: an option decision missing any of the evidence
+        this gate needs is refused rather than filled in from a default.
+        """
+        limits = self.limits
+        spec = decision.option
+
+        # Fail closed on the switch itself. The deployment flag can arm this
+        # code path while the limits have not armed the instrument; a trade must
+        # never be approved by a limit that was never switched on.
+        if not limits.options_enabled:
+            return self._deny(decision, "options are disabled in the risk limits")
+        if spec is None:
+            return self._deny(decision, "option decision carries no contract selection")
+        if not is_option_symbol(decision.symbol) or decision.symbol != spec.contract:
+            return self._deny(
+                decision,
+                f"{decision.symbol} is not the OCC contract this decision selected ({spec.contract})",
+            )
+        # Long premium only. The short side loses more than it can be paid, and
+        # it is margin the account does not have; nothing here can size one.
+        if decision.side != Side.BUY:
+            return self._deny(decision, "only long-premium option orders are supported (side must be BUY)")
+        if spec.right not in ("call", "put"):
+            return self._deny(decision, f"option right {spec.right!r} is neither 'call' nor 'put'")
+
+        cost = float(spec.cost or 0.0)
+        if cost <= 0:
+            return self._deny(decision, "selected contract has no positive debit")
+        # `decision.price` is what the size was derived from. If it is not the
+        # debit the selector quoted, one of the two is stale and every R
+        # multiple downstream would be computed against the wrong entry.
+        if abs(decision.price - cost) > max(0.01, cost * 0.01):
+            return self._deny(
+                decision,
+                f"decision price {decision.price:.2f} is not the selected debit {cost:.2f}",
+            )
+
+        # Time to expiry is the one part of a selection that moves on its own: a
+        # plan written with 8 days left is a 3-day lottery ticket by the time
+        # the loop retries it, and an ITM contract left to expire is assigned.
+        if spec.dte < limits.min_option_dte:
+            return self._deny(
+                decision,
+                f"{decision.symbol} has {spec.dte:d}d to expiry, below the {limits.min_option_dte}d minimum",
+            )
+
+        # A contract is indivisible: a fractional one cannot be sent, and
+        # flooring here would silently change what was just negotiated.
+        if float(decision.quantity) != math.floor(decision.quantity):
+            return self._deny(decision, f"option size {decision.quantity:g} is not a whole number of contracts")
+        quantity = float(decision.quantity)
+        if quantity <= 0:
+            return self._deny(decision, "resulting order size is zero")
+
+        if ctx.trades_today >= limits.max_trades_per_day:
+            return self._deny(decision, f"max trades per day ({limits.max_trades_per_day}) reached")
+
+        # A long option's stop is a premium stop *below* the debit — the plan's
+        # −50% level. Requiring it keeps the position manager's exit rule armed
+        # on the same terms as an equity's; a stop above the debit would exit
+        # the position the moment it opened.
+        if limits.require_stop_loss:
+            if decision.stop_loss is None or decision.stop_loss <= 0:
+                return self._deny(decision, "mandatory premium stop is missing")
+            if decision.stop_loss >= decision.price:
+                return self._deny(decision, "premium stop must be below the debit for a long option")
+
+        return self._option_caps(decision, ctx, cost, quantity, reasons, details)
+
+    def _option_caps(self, decision: TradeDecision, ctx: RiskContext, cost: float, quantity: float, reasons: list[str], details: dict) -> RiskDecision:
+        """Premium, exposure and buying-power caps for a sized option order.
+
+        Split from `_check_option` so both halves stay readable: what is above
+        decides whether the contract is one we may own at all, this half how
+        much of it the account can carry. Every refusal here is negotiable —
+        the idea stands, the size is wrong — so each one names the room.
+        """
+        limits = self.limits
+
+        # Contracts per idea, whatever the premium cap would allow. Without it a
+        # cheap far-dated contract would be sized on budget alone.
+        if quantity > limits.max_option_contracts:
+            return self._negotiate(
+                decision,
+                limits.max_option_contracts * cost,
+                reason=f"option size exceeds the {limits.max_option_contracts}-contract cap",
+            )
+
+        # Premium at risk on one idea: the whole debit can be lost, so this is
+        # the loss the idea is sized to, not a stop distance.
+        if quantity * cost > limits.max_option_premium_pct * ctx.nav:
+            return self._negotiate(
+                decision,
+                limits.max_option_premium_pct * ctx.nav,
+                reason=(
+                    f"option premium ${quantity * cost:,.0f} exceeds "
+                    f"{limits.max_option_premium_pct:.1%} of NAV"
+                ),
+            )
+
+        # Total option premium the book may carry. Held premium is counted at
+        # what the contracts are worth now — the number the venue would report
+        # if the book were liquidated — because a stale cost basis would
+        # understate a position that has run.
+        held = self._option_premium_held(ctx, exclude=decision.symbol)
+        exposure_room = limits.max_options_exposure_pct * ctx.nav - held
+        if quantity * cost > exposure_room:
+            if exposure_room <= 0:
+                return self._deny(
+                    decision,
+                    f"option exposure ${held:,.0f} is already at {limits.max_options_exposure_pct:.0%} of NAV",
+                )
+            return self._negotiate(
+                decision,
+                exposure_room,
+                reason=f"option exposure would exceed {limits.max_options_exposure_pct:.0%} of NAV",
+            )
+
+        # Buying power. Only a buy can overspend, and it spends exactly the
+        # debit; the crypto fee reserve is a venue quirk of another instrument.
+        if ctx.cash is not None and quantity * cost > ctx.cash * 0.999:
+            if ctx.cash * 0.999 < limits.min_notional:
+                return self._deny(
+                    decision,
+                    f"insufficient buying power (${ctx.cash:.2f} available) for {decision.symbol}",
+                )
+            return self._negotiate(
+                decision,
+                ctx.cash * 0.999,
+                reason=f"insufficient buying power (${ctx.cash:.2f} available) for {decision.symbol}",
+            )
+
+        # The venue's own minimum. A debit below it is an order the broker will
+        # refuse, so "approved" would only be a rejection one step later.
+        if quantity * cost < limits.min_notional:
+            return self._deny(
+                decision,
+                f"order premium ${quantity * cost:.2f} is below the ${limits.min_notional:.0f} minimum order",
+            )
+
+        return RiskDecision(
+            approved=True,
+            reasons=reasons,
+            symbol=decision.symbol,
+            side=decision.side,
+            quantity=quantity,
+            stop_loss=decision.stop_loss,
+            target=decision.target,
+            atr=decision.atr,
+            risk_per_unit=decision.risk_per_unit,
+            instrument="option",
+            option=decision.option,
+            details=details,
+        )
 
     def check(self, decision: TradeDecision, ctx: RiskContext) -> RiskDecision:
         limits = self.limits
@@ -126,6 +333,14 @@ class RiskAgent(BaseAgent):
         is_crypto = "/" in decision.symbol
         if not ctx.market_open and not is_crypto:
             return self._deny(decision, "outside market hours")
+
+        # 3b. An option is a different instrument, not a different price. From
+        # here the share screens (price floor, share volume) and the notional
+        # caps below would all be measuring the wrong quantity, so a contract
+        # takes its own path — one that measures money in premium and size in
+        # whole contracts.
+        if decision.instrument == "option":
+            return self._check_option(decision, ctx, reasons, details)
 
         # 4. Penny stock / minimum price (equities only — XRP at 0.78 is not a
         # penny stock, and $5 is an equity-listing heuristic).
@@ -276,5 +491,7 @@ class RiskAgent(BaseAgent):
             target=decision.target,
             atr=decision.atr,
             risk_per_unit=decision.risk_per_unit,
+            instrument=decision.instrument,
+            option=decision.option,
             details=details,
         )

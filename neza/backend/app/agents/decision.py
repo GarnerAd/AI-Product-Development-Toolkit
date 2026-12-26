@@ -14,18 +14,35 @@ crypto pair carried the same dollar risk, which is not a risk limit at all.
 `decide()` also accepts `exclude`, so the orchestrator can ask for the
 next-best candidate when Risk rejects a pick outright — the agents negotiate
 rather than abandoning the whole cycle over one blocked name.
+
+An idea that asked for a contract is picked in its own lane. Confidence is the
+gate's score for a *share* trade — one number per idea, produced by the rule
+that would own the shares — and ranking the two expressions by it kept the
+whole option path dark: the rule that wins this tape is a 5-day RSI reversal,
+which never asks for a contract, so every idea that did ask was the runner-up.
+The option lane is judged instead by what it would actually buy: a contract has
+to exist inside that idea's own premium budget, the selector's spread,
+open-interest and delta caps, and the mandate's contract cap. An idea whose
+chain offers none hands the cycle back to the share pick, unchanged.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable
+
 from ..schemas.agent import (
+    DEFAULT_OPTION_MAX_CONTRACTS,
+    DEFAULT_OPTION_PREMIUM_PCT,
     SINGLE_NAME_CAP,
     AgentRole,
     AnalystReport,
+    OptionSpec,
     PortfolioSnapshot,
     RiskDecision,
     Side,
     StrategyProposal,
     TradeDecision,
+    position_notional,
 )
 from ..services import exit_plan
 from .base import BaseAgent
@@ -37,6 +54,38 @@ NEWS_VETO = -0.35
 # multiplier, because the keyword scorer is a hint, not an edge.
 NEWS_BOOST = 0.35
 NEWS_BOOST_SIZE = 0.05
+
+# Chain lookups the option lane may spend on one decision. Two: the lane's best
+# idea and its runner-up, so one expensive underlying (a $400 stock's contract
+# is far above what a small book's premium budget can pay) cannot starve a cheap
+# one — and no more, because every miss is a chain fetch.
+OPTION_LANE_TRIES = 2
+
+# resolve(underlying, right, spot, max_cost, target_dte) → the chosen contract,
+# or None. A callable rather than a direct import so the agent stays testable
+# without a network, and so the chain is only fetched for the idea that won.
+# `target_dte` is the proposal's expected holding period, so the expiry bought
+# is the one that outlives the thesis rather than the front week.
+if TYPE_CHECKING:  # pragma: no cover
+    from ..services.market_data.options_select import Selection
+
+    OptionResolver = Callable[[str, str, float, float, "int | None"], "Selection | None"]
+else:
+    OptionResolver = Callable
+
+
+@dataclass(frozen=True)
+class OptionMandate:
+    """Permission and limits to express an idea in options this cycle.
+
+    The orchestrator builds one only when BOTH switches agree (the deployment
+    flag and the risk gate's own options block). No mandate means the option
+    path is not reachable at all, which is the default.
+    """
+
+    resolve: OptionResolver
+    premium_pct: float = DEFAULT_OPTION_PREMIUM_PCT
+    max_contracts: int = DEFAULT_OPTION_MAX_CONTRACTS
 
 
 
@@ -51,6 +100,7 @@ class DecisionAgent(BaseAgent):
         prices: dict[str, float],
         market_open: bool = True,
         exclude: set[str] | None = None,
+        options: OptionMandate | None = None,
     ) -> TradeDecision | None:
         exclude = exclude or set()
 
@@ -84,7 +134,10 @@ class DecisionAgent(BaseAgent):
 
         # 2. Conflict / veto rules against current holdings.
         held = {pos.symbol: pos.quantity for pos in portfolio.positions}
-        held_value = {pos.symbol: abs(pos.quantity * pos.price) for pos in portfolio.positions}
+        held_value = {
+            pos.symbol: position_notional(pos.symbol, pos.quantity, pos.price)
+            for pos in portfolio.positions
+        }
         candidates: list[StrategyProposal] = []
         vetoes: list[str] = list(news_note.values())
         for proposal in tuned.values():
@@ -116,16 +169,47 @@ class DecisionAgent(BaseAgent):
         if not candidates:
             return None  # vetoed everything
 
-        # 4. Pick the highest-confidence surviving candidate and size it.
-        pick = max(candidates, key=lambda p: p.confidence)
-        # No live price means the position cannot be sized honestly. Refuse
-        # rather than size against a placeholder that would make the quantity,
-        # the stop, and the target all wrong for the real market.
+        # 4. Pick. Confidence ranks the ideas; how an idea is *expressed* is a
+        # separate question, so an option idea is tried in its own lane (4a) and
+        # the share pick is the lane whose winner takes the cycle.
+        ranked = sorted(candidates, key=lambda p: p.confidence, reverse=True)
+        pick = ranked[0]
+
+        # 4a. Options: when the deployment has armed them and a strategy asked
+        # for that expression, the idea becomes a long call (for a buy thesis) or
+        # a long put (for a bearish one). The strategy named the idea; the
+        # selector names the contract. If no contract qualifies the idea is still
+        # tradable in its underlying — the thesis was gated on the underlying —
+        # so the share path below runs and says in the rationale why. A contract
+        # can only fill in a session, so there is nothing to look up when shut.
+        option_note = ""
+        lane_idea = next((p for p in ranked if p.instrument == "option"), None)
+        if options is not None and market_open and lane_idea is not None:
+            expressed = self._option_lane(
+                ranked, prices, portfolio, options, report.news_scores, vetoes
+            )
+            if expressed is not None:
+                return expressed
+            right = self._option_right(lane_idea)
+            if lane_idea is pick:
+                option_note = (
+                    f" · no qualifying {right} contract for {pick.symbol} — traded underlying"
+                )
+            else:
+                option_note = (
+                    f" · option lane: no qualifying {right} contract for "
+                    f"{lane_idea.symbol} — traded {pick.symbol} shares instead"
+                )
+
+        # 4b. The share path. No live price means the position cannot be sized
+        # honestly. Refuse rather than size against a placeholder that would make
+        # the quantity, the stop, and the target all wrong for the real market.
         price = prices.get(pick.symbol)
         if price is None or price <= 0:
             return None
 
         news_score = report.news_scores.get(pick.symbol)
+
         plan = exit_plan.build(
             symbol=pick.symbol,
             price=price,
@@ -147,7 +231,7 @@ class DecisionAgent(BaseAgent):
             f"· 1R = {plan.risk_per_unit:.4g} ({plan.atr / price:.1%} of price) "
             f"· risks {risk_budget / portfolio.nav:.2%} of NAV "
             f"· stop {plan.stop:.4g} / target {plan.target:.4g} (2.5R)"
-            f"{veto_note}"
+            f"{veto_note}{option_note}"
         )
         if news_note.get(pick.symbol):
             rationale = f"{rationale} · {news_note[pick.symbol]}"
@@ -166,6 +250,164 @@ class DecisionAgent(BaseAgent):
             risk_per_unit=plan.risk_per_unit,
             max_hold_days=plan.max_hold_days,
             news_score=news_score,
+        )
+
+    def _option_lane(
+        self,
+        ranked: list[StrategyProposal],
+        prices: dict[str, float],
+        portfolio: PortfolioSnapshot,
+        mandate: OptionMandate,
+        news_scores: dict[str, float],
+        vetoes: list[str],
+    ) -> TradeDecision | None:
+        """The best option expression this cycle can actually buy, or None.
+
+        The lane is its own contest, ranked by the same confidence as the share
+        field: an option idea's rivals are the other ideas, not the shares of
+        its own underlying (there is one proposal per symbol, and the strategy
+        already said how it wants that idea expressed). What the lane adds is the
+        test a confidence ranking cannot make — a contract has to exist that
+        this idea's own premium budget can pay for, inside the selector's delta,
+        spread and open-interest caps and the mandate's contract cap. An idea
+        whose chain offers none has no option expression today, and the caller
+        falls back to the share pick with a note saying so.
+        """
+        ideas = [p for p in ranked if p.instrument == "option"][:OPTION_LANE_TRIES]
+        for idea in ideas:
+            spot = prices.get(idea.symbol)
+            if spot is None or spot <= 0:
+                continue  # no price, no delta, no honest contract
+            expressed = self._express_in_options(
+                idea, spot, portfolio, mandate, news_scores.get(idea.symbol), vetoes
+            )
+            if expressed is None:
+                continue
+            if idea is not ranked[0]:
+                # The audit trail has to say why a contract went on rather than
+                # the share idea that outscored it: it is the lane, not the
+                # confidence ranking, that decided this.
+                expressed = expressed.model_copy(
+                    update={
+                        "rationale": (
+                            f"{expressed.rationale} · option lane: {idea.symbol} "
+                            f"(conf {idea.confidence:.2f}) expressed over "
+                            f"{ranked[0].symbol} shares (conf {ranked[0].confidence:.2f})"
+                        )
+                    }
+                )
+            return expressed
+        return None
+
+    @staticmethod
+    def _option_right(pick: StrategyProposal) -> str:
+        """Which right expresses the pick: an explicit preference, else mirrored.
+
+        A long call and a long put are the same bet from opposite sides, so the
+        thesis direction decides by default; a strategy that has a reason to
+        want the other one says so on the proposal.
+        """
+        preferred = (pick.option_right or "").strip().lower()
+        if preferred in {"call", "put"}:
+            return preferred
+        return "put" if pick.side == Side.SELL else "call"
+
+    def _express_in_options(
+        self,
+        pick: StrategyProposal,
+        spot: float,
+        portfolio: PortfolioSnapshot,
+        mandate: OptionMandate,
+        news_score: float | None,
+        vetoes: list[str],
+    ) -> TradeDecision | None:
+        """The option version of a gated idea, or None when none qualifies.
+
+        Everything here is per contract: `price` is the debit of one contract,
+        1R is half of it, and the size is whole contracts. The underlying's spot
+        only ever enters as an input to the delta model.
+        """
+        right = self._option_right(pick)
+        # The contract has to fit the budget this idea can actually spend, at
+        # this confidence. Selecting one above it would only hand Risk a trade
+        # it has to refuse.
+        max_cost = exit_plan.option_premium_budget(
+            nav=portfolio.nav,
+            confidence=pick.confidence,
+            premium_pct=mandate.premium_pct,
+            target_weight=pick.target_weight,
+        )
+        if max_cost <= 0:
+            return None
+        # The expiry follows the thesis: a proposal that expects to hold for 30
+        # days should not be handed the front week, whose contract would be
+        # closed by its own expiry deadline two days before the idea resolved.
+        hold_days = pick.expected_holding_days or None
+        try:
+            selection = mandate.resolve(pick.symbol, right, spot, max_cost, hold_days)
+        except Exception:  # noqa: BLE001 — a chain outage is "no option today"
+            return None
+        if selection is None:
+            return None
+
+        plan = exit_plan.build_option(
+            contract=selection.contract,
+            cost=selection.cost,
+            nav=portfolio.nav,
+            confidence=pick.confidence,
+            dte=selection.dte,
+            expiry=selection.expiry,
+            strategy_id=pick.strategy_id,
+            news_score=news_score,
+            target_weight=pick.target_weight,
+            premium_pct=mandate.premium_pct,
+            max_contracts=mandate.max_contracts,
+        )
+        if plan is None:
+            return None
+
+        debit = plan.quantity * plan.entry
+        note = f" · vetoed {len(vetoes)}" if vetoes else ""
+        rationale = (
+            f"{pick.strategy_id} on {pick.symbol} (conf {pick.confidence:.2f}) → "
+            f"{selection.contract} {right} {selection.strike:g} · delta {selection.delta:+.2f} "
+            f"({selection.delta_source}) · {selection.dte} DTE "
+            f"(hold {pick.expected_holding_days}d) · mid {selection.mid:.2f} "
+            f"/ spread {selection.spread_pct:.1%} / OI {selection.open_interest} "
+            f"· {plan.quantity:g} contract(s) risk {debit:.0f} = {debit / portfolio.nav:.2%} of NAV "
+            f"· 1R = {plan.risk_per_unit:.0f} (debit {plan.entry:.0f}) "
+            f"· max loss the whole debit{note}"
+        )
+        return TradeDecision(
+            symbol=selection.contract,
+            sector=pick.sector,
+            strategy_id=pick.strategy_id,
+            side=Side.BUY,   # long premium is a buy of the contract either way
+            quantity=plan.quantity,
+            price=plan.entry,
+            stop_loss=plan.stop,
+            target=plan.target,
+            confidence=pick.confidence,
+            rationale=rationale,
+            atr=plan.atr,
+            risk_per_unit=plan.risk_per_unit,
+            max_hold_days=plan.max_hold_days,
+            news_score=news_score,
+            instrument="option",
+            option=OptionSpec(
+                underlying=selection.underlying,
+                contract=selection.contract,
+                expiry=selection.expiry,
+                right=selection.right,
+                strike=selection.strike,
+                mid=selection.mid,
+                cost=selection.cost,
+                delta=selection.delta,
+                delta_source=selection.delta_source,
+                spread_pct=selection.spread_pct,
+                open_interest=selection.open_interest,
+                dte=selection.dte,
+            ),
         )
 
     def revise(self, decision: TradeDecision, risk: RiskDecision) -> TradeDecision | None:

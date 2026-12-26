@@ -110,6 +110,77 @@ def test_series_replays_cached_snapshot_when_provider_fails(monkeypatch, tmp_pat
     assert float(cached["SPY"].iloc[-1]) == pytest.approx(102.0)
 
 
+def test_closes_ttl_is_hours_for_live_and_minutes_for_degraded() -> None:
+    """Daily bars gain one row per session; a throttled answer must retry soon."""
+    from app.services.market_data import provider as provider_module
+
+    assert provider_module.closes_ttl("live") >= 6 * 3600.0
+    assert provider_module.closes_ttl("cached") <= 300.0
+    assert provider_module.closes_ttl("fallback") <= 300.0
+
+
+def test_live_closes_are_kept_for_hours_but_a_throttled_answer_retries_soon(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from types import SimpleNamespace
+
+    from app.services.market_data import cache as cache_module
+    from app.services.market_data import provider as provider_module
+    from app.services.market_data.yfinance_client import ProviderUnavailable
+
+    clock = {"t": 1_000.0}
+    monkeypatch.setattr(cache_module, "time", SimpleNamespace(monotonic=lambda: clock["t"]))
+    monkeypatch.setattr(provider_module, "_SNAPSHOT_PATH", tmp_path / "closes.json")
+    frame = _series([100.0, 101.0, 102.0])
+
+    live = MarketDataProvider()
+    live_calls = {"n": 0}
+
+    def live_closes(*args, **kwargs):
+        live_calls["n"] += 1
+        return {"SPY": frame}
+
+    monkeypatch.setattr(live.yf, "closes", live_closes)
+
+    assert live._series(["SPY"])[1] == "live"
+    clock["t"] += 3600.0  # an hour later, same session: no refetch
+    assert live._series(["SPY"])[1] == "live"
+    assert live_calls["n"] == 1
+
+    offline = MarketDataProvider()
+    offline_calls = {"n": 0}
+
+    def offline_closes(*args, **kwargs):
+        offline_calls["n"] += 1
+        raise ProviderUnavailable("yfinance cooling down after a Yahoo rate limit")
+
+    monkeypatch.setattr(offline.yf, "closes", offline_closes)
+
+    assert offline._series(["SPY"])[1] == "cached"
+    clock["t"] += provider_module.DEGRADED_TTL + 1.0
+    offline._series(["SPY"])
+    assert offline_calls["n"] == 2, "a throttled answer is retried within minutes"
+
+
+def test_ttl_cache_keeps_each_entry_until_its_own_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from app.services.market_data import cache as cache_module
+
+    clock = {"t": 500.0}
+    monkeypatch.setattr(cache_module, "time", SimpleNamespace(monotonic=lambda: clock["t"]))
+    cache = cache_module.TTLCache(default_ttl=60.0)
+    cache.set("short", 1, ttl=10.0)
+    cache.set("long", 2, ttl=3600.0)
+
+    clock["t"] += 11.0
+    assert cache.get("short") is None
+    assert cache.get("long") == 2
+
+    clock["t"] += 3600.0
+    assert cache.get("long") is None
+
+
 def test_series_reports_fallback_when_nothing_is_cached(monkeypatch, tmp_path) -> None:
     from app.services.market_data import provider as provider_module
     from app.services.market_data.yfinance_client import ProviderUnavailable

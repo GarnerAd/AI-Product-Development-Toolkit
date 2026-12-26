@@ -9,7 +9,17 @@ from __future__ import annotations
 import time
 
 from ..brokers import BrokerUnavailable, get_broker
-from ..schemas.agent import AgentRole, Fill, Order, OrderStatus, RiskDecision, Side, new_id
+from ..schemas.agent import (
+    CONTRACT_MULTIPLIER,
+    AgentRole,
+    Fill,
+    Order,
+    OrderStatus,
+    RiskDecision,
+    Side,
+    is_option_symbol,
+    new_id,
+)
 from ..services.alerts.notify import notify
 from ..services.protection import tidy_after_close
 from .base import BaseAgent
@@ -37,6 +47,8 @@ class ExecutionAgent(BaseAgent):
 
     def execute(self, risk: RiskDecision, price: float | None = None) -> Fill:
         """Place the order, retrying only genuine partial fills."""
+        if risk.instrument == "option":
+            return self._execute_option(risk)
         order_id = new_id("ord")
         remaining = risk.quantity
         filled_qty = 0
@@ -134,6 +146,10 @@ class ExecutionAgent(BaseAgent):
         # only a whole-share equity entry carries the leg at the venue.
         # This also runs when the entry reports ACCEPTED with nothing filled:
         # the stop is keyed off the position, not off the fill report.
+        # A contract never reaches here: `_execute_option` returns above, and
+        # neither venue will rest a stop on an option — the position manager
+        # owns every option exit, so there is nothing to arm and nothing to
+        # flatten over.
         fractional_equity = "/" not in risk.symbol and not float(risk.quantity).is_integer()
         if risk.side == Side.BUY and ("/" in risk.symbol or fractional_equity):
             fill = self._protect(fill, risk.stop_loss, risk.target)
@@ -147,6 +163,79 @@ class ExecutionAgent(BaseAgent):
                     update={"reason": f"{fill.reason}; {note}" if fill.reason else note}
                 )
         return fill
+
+    def _execute_option(self, risk: RiskDecision) -> Fill:
+        """Send one long-premium limit order.
+
+        Three things differ from a share order, and each is a rejection if got
+        wrong: the venue prices a contract per share while every number here is
+        dollars per contract (so the limit is the mid, and the ×100 only exists
+        inside the broker); the order is a plain limit with no bracket legs,
+        because the venue will not carry them for options and the position
+        manager owns the exit; and the time in force is `day`, because an option
+        order that outlives the session it was priced in has no market to fill
+        in.
+
+        There is no fill-chasing loop. A limit at the mid is either filled or
+        resting, and resubmitting a resting order would double the position — a
+        contract is not something to chase with a market order. The one retry
+        is a wash-trade refusal, which means the order never reached the book
+        at all: the opposite side is cleared and it is sent once more.
+        """
+        spec = risk.option
+        order_id = new_id("ord")
+        if spec is None:
+            return self._option_rejected(order_id, risk, "option order carries no contract details")
+        limit = round(float(spec.mid), 2)
+        order = Order(
+            order_id=order_id,
+            symbol=risk.symbol,
+            side=risk.side,
+            quantity=risk.quantity,
+            order_type="limit",
+            limit_price=limit,
+            time_in_force="day",
+            reference_price=limit,
+        )
+        try:
+            fill = self.broker.place_order(order)
+        except BrokerUnavailable as exc:
+            # A wash-trade refusal means our own resting sell on the same
+            # contract is in the way (an exit the manager sent and the venue has
+            # not filled yet). The order never reached the book, so clearing the
+            # opposite side and resubmitting once cannot double the position.
+            if not _is_wash_trade(str(exc)):
+                return self._option_rejected(order_id, risk, str(exc))
+            self._cancel_opposite(risk.symbol, risk.side)
+            try:
+                fill = self.broker.place_order(order)
+            except BrokerUnavailable as retry_exc:
+                return self._option_rejected(order_id, risk, str(retry_exc))
+        if fill.status == OrderStatus.ACCEPTED:
+            # Resting at the mid, nothing filled yet. The position exists only
+            # once it fills; a second submission would double it.
+            fill = fill.model_copy(
+                update={
+                    "reason": f"limit @ {limit:.2f} resting ({fill.reason})"
+                    if fill.reason
+                    else f"limit @ {limit:.2f} resting"
+                }
+            )
+        return fill
+
+    @staticmethod
+    def _option_rejected(order_id: str, risk: RiskDecision, reason: str) -> Fill:
+        """A contract order that never reached the book: nothing was filled."""
+        return Fill(
+            order_id=order_id,
+            symbol=risk.symbol,
+            side=risk.side,
+            quantity=0,
+            fill_price=0.0,
+            slippage_bps=0.0,
+            status=OrderStatus.REJECTED,
+            reason=reason,
+        )
 
     def _cancel_opposite(self, symbol: str, side: Side) -> None:
         """Cancel resting same-symbol orders on the opposite side of `side`.
@@ -278,8 +367,17 @@ class ExecutionAgent(BaseAgent):
                     symbol=fill.symbol,
                     side=Side.SELL,
                     quantity=quantity,
-                    time_in_force="gtc",
-                    reference_price=fill.fill_price,
+                    # A contract has no GTC: an option order that outlives the
+                    # session has no market to fill in.
+                    time_in_force="day" if is_option_symbol(fill.symbol) else "gtc",
+                    # `fill_price` is dollars per contract for an OCC symbol and
+                    # the venue prices a contract per share, so the flatten has
+                    # to convert or the paper book would pay 100× the premium.
+                    reference_price=(
+                        fill.fill_price / CONTRACT_MULTIPLIER
+                        if is_option_symbol(fill.symbol)
+                        else fill.fill_price
+                    ),
                 )
             )
         except BrokerUnavailable as exc:

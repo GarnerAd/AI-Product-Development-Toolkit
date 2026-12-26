@@ -14,6 +14,8 @@ from typing import Literal
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .schemas.agent import DEFAULT_OPTION_PREMIUM_PCT, DEFAULT_OPTIONS_EXPOSURE_PCT
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -83,6 +85,11 @@ class Settings(BaseSettings):
     # later by the broker/risk layer, not here).
     trading_mode: Literal["PAPER", "BACKTEST", "LIVE"] = "PAPER"
     enable_live: bool = False
+    # Minutes the loop stands down from a symbol the operator closed by hand on
+    # the dashboard (services/overrides). Without it the next cycle reads the
+    # same signal, finds nothing held and buys the name straight back. 0 turns
+    # the stand-down off; the close itself still happens.
+    manual_close_block_minutes: int = 480
 
     @field_validator("trading_mode", mode="before")
     @classmethod
@@ -171,6 +178,27 @@ class Settings(BaseSettings):
     # the first basket strategy clears the gate on real data.
     basket_enabled: bool = True
 
+    # Options (long calls and puts). On: the loop may express a long idea in a
+    # contract, and RiskLimits.options_enabled is on too. The pair is kept as two
+    # switches so an account can still be taken out of options from either end —
+    # this flag per deployment, the limits block per risk profile — without a
+    # code change. Both must be true for a single option order to be sent.
+    options_enabled: bool = True
+
+    # The two money caps on the option sleeve, as fractions of NAV, read into
+    # `RiskLimits.max_option_premium_pct` / `.max_options_exposure_pct`. They are
+    # settings and not just schema defaults because they are the one pair of
+    # option numbers an operator has a reason to move: a per-idea budget is a
+    # *percentage* of NAV, so on a small account 2% is less than the price of any
+    # listed contract and the sleeve is silent by arithmetic, not by refusal.
+    # Setting `OPTIONS_MAX_PREMIUM_PCT` higher is therefore how a small book arms
+    # options without a code edit — and it is also the real money at risk on one
+    # idea, since a long option can lose the whole debit. The confidence factor
+    # in `exit_plan.option_premium_budget` means the debit actually spent is
+    # 0.6–1.0 of this cap, so a contract needs the cap to clear it by that much.
+    options_max_premium_pct: float = DEFAULT_OPTION_PREMIUM_PCT
+    options_max_exposure_pct: float = DEFAULT_OPTIONS_EXPOSURE_PCT
+
     # --- alerts (email + Telegram) --------------------------------------
     smtp_host: str = ""
     smtp_port: int = 587
@@ -253,3 +281,19 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return a process-wide cached Settings instance."""
     return Settings()
+
+
+def option_limit_overrides() -> dict[str, float]:
+    """The option money caps as `RiskLimits` keyword arguments.
+
+    One function so the risk gate and the manual-order gate cannot disagree
+    about the number: both build their `RiskLimits` through it, and the value
+    they get is the environment's, not a literal. Read once at agent
+    construction, so a change to `OPTIONS_MAX_PREMIUM_PCT` in `.env` lands on
+    the next restart rather than on the next cycle.
+    """
+    settings = get_settings()
+    return {
+        "max_option_premium_pct": settings.options_max_premium_pct,
+        "max_options_exposure_pct": settings.options_max_exposure_pct,
+    }

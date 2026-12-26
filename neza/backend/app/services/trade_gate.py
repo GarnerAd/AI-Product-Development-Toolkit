@@ -16,11 +16,13 @@ exceed a position cap in paper, and cannot do so with real money.
 """
 from __future__ import annotations
 
+from ..config import option_limit_overrides
 from ..schemas.agent import RiskLimits
 from ..schemas.broker import GateReport
 
-# Shared with the RiskAgent so the two cannot drift apart.
-LIMITS = RiskLimits()
+# Shared with the RiskAgent so the two cannot drift apart — including the option
+# money caps, which the environment can move.
+LIMITS = RiskLimits(**option_limit_overrides())
 
 # A single manual order above this share of equity is worth flagging; below it,
 # warnings would fire on every trade and train the operator to ignore them.

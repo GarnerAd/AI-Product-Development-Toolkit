@@ -1,7 +1,7 @@
 """SQLAlchemy engine + session management (SQLite by default)."""
 from __future__ import annotations
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -11,6 +11,33 @@ Base = declarative_base()
 
 _engine = None
 _Session = None
+
+# SQLite's default is a 5-second busy timeout on a rollback-journal database, in
+# which a writer blocks every reader and vice versa. The backend has two writers
+# that do not know about each other — the scheduler thread writing the audit
+# trail and the API thread serving the dashboard — so a long cycle plus a page
+# refresh was enough to raise `database is locked` (eleven 500s in the log, and
+# one reproduced live: `database is locked (5)` at 23:16:02 during a loop-tick
+# write). WAL lets readers and one writer work at the same time, and a longer
+# busy timeout absorbs the remaining waits instead of failing the request.
+BUSY_TIMEOUT_MS = 8000
+
+
+def _sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+    """Set WAL + a generous busy timeout on every new SQLite connection."""
+    cursor = dbapi_connection.cursor()
+    try:
+        # A no-op that returns "memory" for an in-memory database, which is what
+        # the tests use — harmless there, and what makes the file database
+        # survive concurrent reads.
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+        # Safe under WAL: a commit survives the process dying, at the cost of
+        # possibly losing the last transaction on a power cut rather than a
+        # fsync on every commit.
+        cursor.execute("PRAGMA synchronous=NORMAL")
+    finally:
+        cursor.close()
 
 
 def _add_missing_columns(engine) -> None:
@@ -49,6 +76,8 @@ def init_db(url: str | None = None) -> None:
     elif url.startswith("sqlite"):
         kwargs = {"connect_args": {"check_same_thread": False}}
     _engine = create_engine(url, future=True, **kwargs)
+    if url.startswith("sqlite"):
+        event.listen(_engine, "connect", _sqlite_pragmas)
     _Session = sessionmaker(bind=_engine, expire_on_commit=False, autoflush=False)
 
     from . import models  # noqa: F401 — registers tables on Base

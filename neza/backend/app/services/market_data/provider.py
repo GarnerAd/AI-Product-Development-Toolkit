@@ -85,6 +85,21 @@ _SNAPSHOT_PATH = (
     else Path(__file__).resolve().parents[3] / ".cache" / "market_closes.json"
 )
 
+# Daily bars gain one row per session and the prices the dashboard moves on come
+# from the Alpaca stream, so refetching the whole 51-symbol batch every fifteen
+# minutes spent Yahoo budget for nothing and kept the IP inside the limiter's
+# penalty window. A live answer is now good for hours.
+CLOSES_TTL = 6 * 3600.0
+# The opposite case: a throttled or synthetic answer must be retried soon, or a
+# single rate-limited cycle would pin the panel to the stale snapshot until the
+# long TTL expires — hours after Yahoo has forgiven the IP.
+DEGRADED_TTL = 120.0
+
+
+def closes_ttl(source: str) -> float:
+    """How long a close series may be served before the provider is asked again."""
+    return CLOSES_TTL if source == "live" else DEGRADED_TTL
+
 
 class MarketDataProvider:
     """Composes raw clients + fallback, exposes ready-to-serve data."""
@@ -96,7 +111,7 @@ class MarketDataProvider:
         news_client: NewsClient | None = None,
     ) -> None:
         settings = get_settings()
-        self.cache = TTLCache(default_ttl=900.0)
+        self.cache = TTLCache(default_ttl=CLOSES_TTL)
         self.yf = yf_client or YfClient(timeout=12)
         self.fred = fred_client or FredClient(settings.fred_api_key)
         self.news_client = news_client or NewsClient(timeout=5.0)
@@ -142,7 +157,15 @@ class MarketDataProvider:
 
             return {t: fallback.synthetic_close(t) for t in tickers}, "fallback"
 
-        return self.cache.get_or_set(key, factory)
+        hit = self.cache.get(key)
+        if hit is not None:
+            return hit
+
+        result = factory()
+        # Live answers are kept for hours, throttled ones are retried shortly:
+        # how long to hold a series depends on which one this is.
+        self.cache.set(key, result, ttl=closes_ttl(result[1]))
+        return result
 
     @staticmethod
     def _save_snapshot(series: dict[str, pd.Series]) -> None:

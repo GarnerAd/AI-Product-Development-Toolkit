@@ -6,7 +6,7 @@ import pytest
 from app.agents.orchestrator import Orchestrator, default_market, default_portfolio
 from app.db import init_db
 from app.db.models import AgentMessage
-from app.schemas.agent import AgentRole, Side, StrategyProposal
+from app.schemas.agent import AgentRole, ExitAction, Side, StrategyProposal
 
 
 class _BlockingStrategy:
@@ -235,3 +235,119 @@ def test_a_resized_retry_is_not_blocked() -> None:
 
     assert oc._blocked_retry(same) is True
     assert oc._blocked_retry(resized) is False
+
+
+# --- the fast exit tick -----------------------------------------------------
+
+class _RecordingManager:
+    """A manager that records the marks it was handed and returns a fixed exit."""
+
+    role = AgentRole.MANAGER
+    name = "PositionManagerAgent"
+
+    def __init__(self, exits: list | None = None) -> None:
+        self.prices: dict[str, float] = {}
+        self.news_scores: object = None
+        self.calls = 0
+        self._exits = exits if exits is not None else [
+            ExitAction(
+                symbol="XOM",
+                action="target",
+                quantity=10.0,
+                price=160.6,
+                reason="level met",
+                r_multiple=2.0,
+            )
+        ]
+
+    def manage(self, prices=None, news_scores=None, now=None):
+        self.calls += 1
+        self.prices = dict(prices or {})
+        self.news_scores = news_scores
+        return list(self._exits)
+
+
+class _UntouchedAgent:
+    """An agent the exit tick must never reach — it only runs the manager."""
+
+    role = AgentRole.ANALYST
+    name = "Untouched"
+
+    def __getattr__(self, attribute: str):
+        raise AssertionError(f"the exit tick called {attribute} on an agent it should not touch")
+
+
+def test_manage_open_takes_exits_without_running_the_entry_search() -> None:
+    """The fast tick is the manager and nothing else.
+
+    It exists so a premium is marked every minute; the analyst, the strategy
+    backtests and the decision agent are exactly what make a full cycle slow,
+    so they must not be reachable from it.
+    """
+    manager = _RecordingManager()
+    untouched = _UntouchedAgent()
+    orch = Orchestrator(
+        analyst=untouched,
+        strategy=untouched,
+        decision=untouched,
+        execution=untouched,
+        monitor=untouched,
+        manager=manager,
+    )
+
+    exits = orch.manage_open(default_market(market_open=True))
+
+    assert [e.action for e in exits] == ["target"]
+    assert manager.calls == 1
+    # Same marks the cycle manages against, so the two can never disagree.
+    assert manager.prices["XOM"] == default_market(market_open=True).quotes["XOM"]["price"]
+    assert manager.news_scores == {}, "news exits belong to the loop cadence, not this tick"
+
+
+def test_manage_open_persists_only_the_ticks_that_traded() -> None:
+    """Sixty rows an hour of \"nothing happened\" would bury the loop's own trail."""
+    quiet = _RecordingManager(exits=[])
+    Orchestrator(manager=quiet).manage_open(default_market(market_open=True))
+
+    from app.db import get_session
+
+    session = get_session()
+    assert session.query(AgentMessage).count() == 0
+    session.close()
+
+    Orchestrator(manager=_RecordingManager()).manage_open(default_market(market_open=True))
+
+    session = get_session()
+    rows = session.query(AgentMessage).all()
+    assert [r.role for r in rows] == ["manager"]
+    assert rows[0].payload_json.count("target") == 1
+    session.close()
+
+
+def test_manage_open_survives_a_manager_that_blows_up() -> None:
+    """A broker outage on a fast tick must cost a minute, not the tick thread."""
+
+    class _ExplodingManager:
+        role = AgentRole.MANAGER
+        name = "PositionManagerAgent"
+
+        def manage(self, prices=None, news_scores=None, now=None):
+            raise RuntimeError("broker unreachable")
+
+    orch = Orchestrator(manager=_ExplodingManager())
+
+    assert orch.manage_open(default_market(market_open=True)) == []
+
+
+def test_manage_open_stops_at_the_kill_switch() -> None:
+    """The kill switch has to stop exits too, or it is not a kill switch."""
+    manager = _RecordingManager()
+    orch = Orchestrator(manager=manager)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            "app.agents.orchestrator.is_kill_switch_active", lambda: True, raising=True
+        )
+        assert orch.manage_open(default_market(market_open=True)) == []
+
+    assert manager.calls == 0

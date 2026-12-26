@@ -6,9 +6,11 @@ so the SQLite audit trail records exactly what the platform reasoned about.
 """
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -88,6 +90,108 @@ class StrategyProposal(BaseModel):
     # rule that says "half a bet today" says it here rather than pretending
     # its signal is binary; clamped to [0, 1] by the sizing path.
     target_weight: float = 1.0
+    # How the idea may be expressed. A strategy proposes a *name*, not a
+    # contract; when options are armed the decision agent may express a long
+    # idea in calls, and `option_right` is the strategy's own preference when
+    # it has one. Both are defaulted so every existing strategy is unchanged.
+    instrument: Literal["equity", "crypto", "option"] = "equity"
+    option_right: str | None = None
+
+
+# --- options ----------------------------------------------------------------
+
+# One listed option contract covers 100 shares. There are two units and the
+# whole option path is an exercise in never confusing them:
+#
+# * **dollars per contract** (premium × 100) — everything an agent decides with.
+#   OptionSpec.cost, TradeDecision.price/stop_loss/target, RiskDecision.option
+#   .cost, Fill.fill_price, an option ExitPlan's entry/stop/target/atr/
+#   risk_per_unit, ExitAction.price/stop, and every Trade row for a contract.
+#   A debit, a stop and a P&L are all quoted this way, so 1 position of 2
+#   contracts at 5.30 is "2 at 530" and is 1060 real dollars.
+# * **per-share premium** — what a venue quotes and what a broker position says.
+#   OptionSpec.mid (the limit price an order is sent at), Order.limit_price for
+#   a contract, Alpaca's order payload, BrokerPosition.avg_entry_price, and the
+#   book's PositionView.price.
+#
+# The conversion therefore happens at the venue boundary and nowhere else:
+# brokers/alpaca.py on the way out (_price_str) and on the way back in
+# (filled_avg_price × 100), brokers/paper.py for cash and fills, and
+# broker_book._build_snapshot when it turns a position into a view. A new
+# consumer that reads a price has to say which of the two it is holding — that
+# is the only place a 100× error can come from.
+CONTRACT_MULTIPLIER = 100.0
+
+# An OCC symbol: root, YYMMDD, C|P, and the strike in thousandths over 8 digits
+# (``00550000`` → 550.0). The pattern lives here because the broker, the market
+# data layer, the book and the agents all have to agree on what an option
+# symbol looks like — a disagreement is a 100× error in a P&L, not a cosmetic one.
+OCC_RE = re.compile(r"^([A-Z]{1,5})(\d{6})([CP])(\d{8})$")
+
+
+def is_option_symbol(symbol: str | None) -> bool:
+    """True for an OCC option symbol, e.g. ``SPY261223C00550000``."""
+    return bool(OCC_RE.match((symbol or "").strip().upper()))
+
+
+def option_underlying(symbol: str | None) -> str | None:
+    """The root of an OCC symbol (``AAPL`` for ``AAPL250620C00200000``).
+
+    None for anything that is not an option symbol, so callers can use this as
+    the test as well: a None answer means "treat it as an ordinary symbol".
+    """
+    match = OCC_RE.match((symbol or "").strip().upper())
+    return match.group(1) if match else None
+
+
+def position_notional(symbol: str | None, quantity: float, price: float) -> float:
+    """Dollars of exposure for a position quoted at a *per-share* price.
+
+    Every exposure check in the platform (gross, sector, single-name, premium)
+    asks the same question — how many dollars does this position tie up — and
+    the answer is `quantity × price` for shares and crypto but `× 100` for a
+    contract, because its price is a per-share premium while its quantity is
+    contracts. Doing that multiplication inline is how an option position ends
+    up looking a hundred times smaller than it is.
+    """
+    notional = abs(float(quantity or 0.0) * float(price or 0.0))
+    return notional * CONTRACT_MULTIPLIER if is_option_symbol(symbol) else notional
+
+
+# Default option limits. The contract selector, the sizing plan and the risk
+# gate all read these, so the three can never disagree about what "a normal
+# option trade" is. `RiskLimits` re-exposes each as a field, so a deployment
+# can tighten one without editing the code.
+DEFAULT_OPTION_PREMIUM_PCT = 0.02      # debit at risk per idea, fraction of NAV
+DEFAULT_OPTIONS_EXPOSURE_PCT = 0.10    # total premium the book may carry
+DEFAULT_OPTION_DTE_MIN = 7
+DEFAULT_OPTION_DTE_MAX = 45
+DEFAULT_OPTION_SPREAD_PCT = 0.15       # widest bid/ask spread worth crossing
+DEFAULT_OPTION_MIN_OPEN_INTEREST = 100
+DEFAULT_OPTION_MAX_CONTRACTS = 5
+
+
+class OptionSpec(BaseModel):
+    """The listed contract a decision is about.
+
+    The strategy layer never picks a strike — a deterministic selector does —
+    so the decision carries the whole selection: what was chosen, what it cost,
+    and how the delta was arrived at. A vendor greek and a modelled one are not
+    the same evidence, and the audit trail has to say which was used.
+    """
+
+    underlying: str
+    contract: str              # OCC symbol, e.g. "AAPL250620C00200000"
+    expiry: str                # ISO date
+    right: str                 # "call" | "put"
+    strike: float
+    mid: float                 # per-share premium the limit is placed at
+    cost: float                # dollars for one contract (mid × 100) — this is 1R
+    delta: float               # signed: puts are negative
+    delta_source: str = "vendor"   # "vendor" | "model"
+    spread_pct: float = 0.0        # (ask − bid) / mid, at selection
+    open_interest: int = 0
+    dte: int = 0                   # calendar days to expiry, at selection
 
 
 # --- decision ---------------------------------------------------------------
@@ -112,6 +216,11 @@ class TradeDecision(BaseModel):
     # The news read that shaped this decision (-1..+1), so the audit trail shows
     # whether the trade was taken into a headwind and survived the veto.
     news_score: float | None = None
+    # What is actually being bought. "option" means `symbol` is an OCC contract,
+    # `price` is the dollar cost of one contract, and `option` carries the rest
+    # of the selection. Defaulted, because every existing decision is an equity.
+    instrument: Literal["equity", "crypto", "option"] = "equity"
+    option: OptionSpec | None = None
 
 
 # --- risk -------------------------------------------------------------------
@@ -150,6 +259,27 @@ class RiskLimits(BaseModel):
     # A risk agent that "approves" a smaller order approves a rejection.
     min_notional: float = 10.0
     require_stop_loss: bool = True
+    # --- options ------------------------------------------------------------
+    # On, and the deployment's OPTIONS_ENABLED switch has to agree: the gate
+    # still refuses every option idea when either side is off, so switching
+    # options off is one line in either place and never a code change.
+    options_enabled: bool = True
+    # Premium at risk on one option idea, as a fraction of NAV. A long option
+    # can lose the whole debit, so this is the loss the trade is sized to —
+    # there is no stop distance to divide by.
+    max_option_premium_pct: float = DEFAULT_OPTION_PREMIUM_PCT
+    # Total option premium the book may hold at once.
+    max_options_exposure_pct: float = DEFAULT_OPTIONS_EXPOSURE_PCT
+    # Expiry window. Inside a week theta is a countdown, past six weeks the
+    # contract is dear and slow; the window is where a swing idea lives.
+    min_option_dte: int = DEFAULT_OPTION_DTE_MIN
+    max_option_dte: int = DEFAULT_OPTION_DTE_MAX
+    # A spread wider than this makes the round trip cost more than the edge.
+    max_option_spread_pct: float = DEFAULT_OPTION_SPREAD_PCT
+    # Open interest is the only way out that is not the market maker's bid.
+    min_option_open_interest: int = DEFAULT_OPTION_MIN_OPEN_INTEREST
+    # Contracts per idea, whatever the premium cap would allow.
+    max_option_contracts: int = DEFAULT_OPTION_MAX_CONTRACTS
 
 
 class RiskContext(BaseModel):
@@ -178,6 +308,11 @@ class RiskDecision(BaseModel):
     target: float | None = None
     atr: float | None = None
     risk_per_unit: float | None = None
+    # The instrument travels with the approval: execution has to know it is
+    # sending an OCC symbol as a limit-in-premium single-leg order rather than
+    # a share order with bracket legs. Passed through, never invented here.
+    instrument: Literal["equity", "crypto", "option"] = "equity"
+    option: OptionSpec | None = None
     halt_trading: bool = False
     halt_reason: str | None = None
     details: dict = Field(default_factory=dict)

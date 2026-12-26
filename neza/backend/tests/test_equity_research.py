@@ -1,12 +1,11 @@
 """Equity research: the guard fails clean without a network call."""
 import datetime as dt
-import time
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
-from app.services.market_data import equity_research
+from app.services.market_data import equity_research, yahoo_throttle
 from app.services.market_data.equity_research import research
 
 # Captured before any fixture patches it; the disk round-trip test restores it.
@@ -19,9 +18,8 @@ def _fresh_research_caches(monkeypatch: pytest.MonkeyPatch):
     equity_research._research_cache.clear()
     equity_research._filings_cache.clear()
     equity_research._stale.clear()
-    equity_research._yf_cooldown_until = 0.0
+    yahoo_throttle.reset()  # the gate is shared with the market-data batches
     equity_research._last_yf_call = 0.0
-    equity_research._last_yf_error = None
     equity_research._last_stale_save = 0.0
     # The live backend's on-disk stale cache is none of the tests' business.
     monkeypatch.setattr(equity_research, "_save_stale_to_disk", lambda: None)
@@ -295,7 +293,7 @@ def test_a_rate_limit_puts_yfinance_on_cooldown(monkeypatch: pytest.MonkeyPatch)
 
     research("CD1")
 
-    assert equity_research._yf_cooldown_until > time.monotonic()
+    assert yahoo_throttle.in_cooldown()
 
     called = {"n": 0}
 
@@ -436,6 +434,65 @@ def test_sub_dollar_candles_keep_their_decimals(monkeypatch: pytest.MonkeyPatch)
 
     assert out["candles"][-1]["close"] == 0.050456
     assert out["candles"][-1]["low"] == 0.048901
+
+
+def test_candles_skip_yfinance_while_the_gate_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chart is the last path that would have kept knocking during a cooldown."""
+    yahoo_throttle.mark_rate_limited(RuntimeError("YFRateLimitError: Too Many Requests"))
+    called = {"n": 0}
+
+    def counting(sym, timeout=12.0):
+        called["n"] += 1
+        raise AssertionError("the gate must stop the chart before it reaches yfinance")
+
+    monkeypatch.setattr(equity_research, "_ticker", counting)
+    monkeypatch.setattr(equity_research, "frame_for", lambda sym: _frame(80))
+
+    out = equity_research.candles("AAPL", "1mo")
+
+    assert called["n"] == 0
+    assert out["source"] == "alpaca", "the Alpaca bars are the same frame the tab reads"
+
+    # No bars either: the payload names the reason instead of looking empty.
+    monkeypatch.setattr(equity_research, "frame_for", lambda sym: None)
+    out2 = equity_research.candles("AAPL", "1mo")
+
+    assert out2["candles"] == []
+    assert "YFRateLimitError" in out2["error"]
+
+
+def test_a_chart_429_puts_the_whole_process_on_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A throttled history call must silence the batch too, not just the chart."""
+    monkeypatch.setattr(equity_research, "_ticker", _yf_rate_limited)
+    monkeypatch.setattr(equity_research, "frame_for", lambda sym: _frame(80))
+
+    out = equity_research.candles("AAPL", "1mo")
+
+    assert out["source"] == "alpaca"
+    assert yahoo_throttle.in_cooldown()
+
+
+def test_filings_skip_yfinance_while_the_gate_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    yahoo_throttle.mark_rate_limited(RuntimeError("YFRateLimitError: Too Many Requests"))
+    called = {"n": 0}
+
+    def counting(sym, timeout=12.0):
+        called["n"] += 1
+        return SimpleNamespace(sec_filings=[])
+
+    monkeypatch.setattr(equity_research, "_ticker", counting)
+
+    out = equity_research.filings("FILED1")
+
+    assert called["n"] == 0
+    assert out["filings"] == []
+    assert "YFRateLimitError" in out["error"]
 
 
 def test_intraday_candles_use_the_alpaca_frame(monkeypatch: pytest.MonkeyPatch) -> None:

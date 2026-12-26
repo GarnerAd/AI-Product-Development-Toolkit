@@ -11,7 +11,7 @@ import time
 
 import httpx
 
-from ..schemas.agent import Fill, Order, OrderStatus
+from ..schemas.agent import CONTRACT_MULTIPLIER, Fill, Order, OrderStatus, is_option_symbol
 from .base import Broker, BrokerAccount, BrokerOrder, BrokerPosition, BrokerUnavailable
 
 _REJECTED_STATUSES = {"rejected", "canceled", "cancelled", "expired", "replaced", "suspended"}
@@ -72,6 +72,13 @@ def _price_str(symbol: str, value: float) -> str:
 
     A price is not a balance, so this rounds to the tick rather than truncating.
     """
+    if is_option_symbol(symbol):
+        # A contract ticks in nickels above $3.00 and in pennies at or below it.
+        # A mid like 5.13 sits off the nickel grid and is answered with 422
+        # "invalid price increment" — meaning a perfectly good mid order never
+        # reaches the book. Snap to the grid.
+        step = 0.05 if float(value) > 3.0 else 0.01
+        return f"{round(round(float(value) / step) * step, 2):.2f}"
     decimals = 8 if "/" in symbol else 2
     text = f"{float(value):.{decimals}f}".rstrip("0").rstrip(".")
     return text or "0"
@@ -86,10 +93,16 @@ def _tif_for(symbol: str, quantity: float) -> str:
     the close, the manager re-checks the book each cycle and re-arms what is
     missing; a stop that has to be renewed is worth incomparably more than no
     stop at all. Crypto quotes fractional by nature and keeps `gtc`.
+
+    Options are `day` only: the venue does not carry a resting multi-day order
+    on a contract, so the whole-number check must not hand one `gtc`.
     """
+    if is_option_symbol(symbol):
+        return "day"
     if "/" in symbol or float(quantity).is_integer():
         return "gtc"
     return "day"
+
 
 class AlpacaBroker(Broker):
     name = "alpaca"
@@ -167,15 +180,24 @@ class AlpacaBroker(Broker):
         if not self.is_available():
             raise BrokerUnavailable("Alpaca API keys are not configured")
         is_crypto = "/" in order.symbol
+        is_option = is_option_symbol(order.symbol)
         if order.order_type not in {"market", "limit"}:
             # Never let a stop or stop_limit degrade into a market order here.
             raise BrokerUnavailable(
                 f"order_type {order.order_type!r} must be placed via place_protective_stop"
             )
+        if is_option and not float(order.quantity).is_integer():
+            # A contract cannot be split. Sending 1.5 would be a 422 that looks
+            # like a venue problem rather than the sizing bug it is.
+            raise BrokerUnavailable(f"option quantity {order.quantity:g} is not a whole number of contracts")
         tif = order.time_in_force or "day"
         if is_crypto and tif == "day":
             # Crypto venues have no session, so they reject day orders outright.
             tif = "gtc"
+        if is_option:
+            # And the reverse: a contract order lives for one session. `gtc`
+            # here would be refused outright, not quietly shortened.
+            tif = "day"
         payload: dict = {
             "symbol": order.symbol,
             "qty": _qty_str(order.quantity),
@@ -192,8 +214,11 @@ class AlpacaBroker(Broker):
         # is fractional, so attaching legs there rejects the whole order. Legs
         # are only attached when the venue will take them; a fractional entry
         # gets its stop from `_protect()` after the fill, exactly like crypto.
+        # Options carry no bracket legs at all: the venue answers an option
+        # order with an `order_class` by refusing it, and the position manager
+        # owns the premium exit anyway.
         fractional_equity = not is_crypto and not float(order.quantity).is_integer()
-        if (order.stop_loss or order.take_profit) and not is_crypto and not fractional_equity:
+        if (order.stop_loss or order.take_profit) and not is_crypto and not is_option and not fractional_equity:
             # Alpaca ignores a bare `stop_loss` on a simple order; the class is
             # what actually registers the protective legs. With both a stop and
             # a target the entry becomes a bracket (`otoco`), which links the
@@ -225,6 +250,11 @@ class AlpacaBroker(Broker):
         # filled crypto order into a phantom "accepted".
         filled_qty = _num(data.get("filled_qty"))
         avg_price = _num(data.get("filled_avg_price"))
+        if is_option:
+            # The venue quotes a contract per share; everything above this
+            # adapter counts in dollars per contract. This is the inbound half
+            # of the one conversion the platform allows.
+            avg_price *= CONTRACT_MULTIPLIER
 
         # Derive status from quantities, not the label alone: an "accepted"
         # order has filled nothing yet and must never be treated as a partial
@@ -376,6 +406,15 @@ class AlpacaBroker(Broker):
         """
         if not self.is_available():
             raise BrokerUnavailable("Alpaca API keys are not configured")
+        if is_option_symbol(symbol):
+            # A resting stop on a contract prices in premium per share, and the
+            # units above are dollars per contract: sending one as-is would be a
+            # stop 100× away from the bid. The manager owns the option exit, so
+            # this is wired to fail loudly rather than to be quietly wrong.
+            raise BrokerUnavailable(
+                f"a resting protective stop is not placed on an option contract ({symbol}); "
+                "the position manager owns the premium exit"
+            )
         if quantity <= 0 or stop_price <= 0:
             return None
 
@@ -414,6 +453,11 @@ class AlpacaBroker(Broker):
         """
         if not self.is_available():
             raise BrokerUnavailable("Alpaca API keys are not configured")
+        if is_option_symbol(symbol):
+            raise BrokerUnavailable(
+                f"a resting take-profit is not placed on an option contract ({symbol}); "
+                "the position manager owns the premium exit"
+            )
         if quantity <= 0 or limit_price <= 0:
             return None
 

@@ -24,7 +24,10 @@ from ..schemas.agent import (
     RiskContext,
     Side,
     TradeDecision,
+    is_option_symbol,
     new_id,
+    option_underlying,
+    position_notional,
 )
 from ..services import universe as _universe
 from ..services.market_data.calendar import us_market_open
@@ -39,6 +42,7 @@ from .strategy import StrategyAgent
 from ..services.alerts.notify import notify
 from ..services.control import is_kill_switch_active
 from ..services.exits import record_stop_exits
+from ..services import overrides
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +55,11 @@ _CRYPTO_CASH_TTL = 900.0
 _crypto_cash_ceiling: float | None = None
 _crypto_cash_at = 0.0
 _AVAILABLE_RE = re.compile(r'"available":\s*"([0-9.]+)"')
+
+
+def _utc_hm(ts: float) -> str:
+    """Epoch seconds as "HH:MM UTC" — wall-clock time in a log line, not a float."""
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%H:%M UTC")
 
 
 def _learn_crypto_cash(symbol: str, reason: str | None) -> None:
@@ -175,10 +184,20 @@ def live_portfolio() -> PortfolioSnapshot:
                 # Normalised to the market-data convention ("ETH/USD"), because
                 # DecisionAgent compares these against proposal symbols to veto
                 # re-buying what is already held. Alpaca says "ETHUSD", so an
-                # unconverted symbol silently reads as "not held".
-                symbol=bar_symbol(p.symbol, p.asset_class),
-                sector=_sector_of(bar_symbol(p.symbol, p.asset_class)),
+                # unconverted symbol silently reads as "not held". An OCC symbol
+                # is already in its own convention and is left exactly as it is.
+                symbol=p.symbol if is_option_symbol(p.symbol)
+                else bar_symbol(p.symbol, p.asset_class),
+                # A contract is filed under its underlying's sector: the sector
+                # cap is about the risk, and a call on a chipmaker is chipmaker
+                # exposure however it is wrapped.
+                sector=_sector_of(
+                    option_underlying(p.symbol) or bar_symbol(p.symbol, p.asset_class)
+                ),
                 quantity=p.quantity,
+                # Per-share premium for a contract, and the share price for
+                # everything else; every dollar exposure computed from this
+                # goes through `position_notional`, which applies the ×100.
                 price=p.last_price,
             )
             for p in book["positions"]
@@ -254,6 +273,42 @@ class Orchestrator:
         # negotiates a smaller size the retry is a new order and must pass.
         self._last_rejection: dict[tuple[str, str], tuple[float, float]] = {}
 
+    def manage_open(self, market: MarketSnapshot | None = None) -> list[ExitAction]:
+        """Review the open book and trade the exits — nothing else.
+
+        The full cycle re-runs every strategy backtest and the news model, so it
+        cannot run every minute; the manager only needs fresh marks. This is
+        what the fast exit tick calls, and it is the same `manager.manage` the
+        cycle runs first: same stops, same premium ladder, same banking — just
+        without the entry search behind it. News exits are the one thing left
+        out, because the news model is part of what makes a full cycle slow;
+        they still fire on the loop cadence.
+        """
+        if is_kill_switch_active():
+            return []
+        # Marks come from the live feeds, the same snapshot the cycle manages
+        # against, so a fast tick and a loop tick can never disagree on price.
+        market = market or live_market()
+        prices = {sym: float(q.get("price", 100.0)) for sym, q in market.quotes.items()}
+        try:
+            exits = self.manager.manage(prices=prices, news_scores={})
+        except Exception:  # noqa: BLE001 — managing positions must never kill the loop
+            logger.warning("exit review failed; the loop will try again", exc_info=True)
+            return []
+        if exits:
+            # Only a tick that actually traded is persisted: one row every
+            # minute would bury the loop's own audit trail in bookkeeping.
+            self._persist(
+                AgentMessage(
+                    run_id=new_id("exit"),
+                    role=AgentRole.MANAGER,
+                    agent_name=self.manager.name,
+                    kind="output",
+                    payload={"actions": [a.model_dump() for a in exits]},
+                )
+            )
+        return exits
+
     def run_loop(self, portfolio: PortfolioSnapshot | None = None, market: MarketSnapshot | None = None) -> LoopResult:
         # Defaults come from the live book and live prices. Tests pass explicit
         # fixtures, which is the only way to keep a run deterministic.
@@ -312,6 +367,26 @@ class Orchestrator:
             return LoopResult(run_id=run_id, status="rejected", trades_attempted=0, messages=messages, exits=exits)
 
         passed = [p for p in proposals if p.backtest_passed]
+        # A name the operator closed by hand is not the bot's to re-open. The
+        # block is timed (services/overrides), so this is a stand-down rather
+        # than a ban, and the log line says which symbol and until when — an
+        # absent trade has to read as a decision, not as a broken loop. One
+        # store read per cycle, not one per proposal.
+        standdown = {b.symbol: b for b in overrides.blocks()}
+        if standdown:
+            kept = []
+            for p in passed:
+                block = standdown.get(overrides.key(p.symbol))
+                if block is None:
+                    kept.append(p)
+                    continue
+                logger.info(
+                    "not entering %s: closed by the operator at %s, standing down until %s",
+                    p.symbol,
+                    _utc_hm(block.closed_at),
+                    _utc_hm(block.until),
+                )
+            passed = kept
         if not passed:
             # No single-name idea survived the gate. The multi-symbol strategies
             # get their turn on the same tick: one leg per order, chosen by the
@@ -324,7 +399,10 @@ class Orchestrator:
             return LoopResult(run_id=run_id, status="rejected", trades_attempted=0, messages=messages, exits=exits)
 
         # 4. Decision (resolves conflicts among gated proposals; may veto everything).
-        decision = self.decision.decide(report, passed, portfolio, prices, market_open=market.market_open)
+        mandate = self._option_mandate()
+        decision = self.decision.decide(
+            report, passed, portfolio, prices, market_open=market.market_open, options=mandate
+        )
         log(AgentRole.DECISION, self.decision, "output", {"decision": decision.model_dump() if decision else None})
         if decision is None:
             return LoopResult(run_id=run_id, status="rejected", trades_attempted=0, messages=messages, exits=exits)
@@ -338,6 +416,12 @@ class Orchestrator:
         # name is refused outright and Decision puts up a different candidate.
         def ctx_for(d) -> RiskContext:
             # Crypto has no session, so the market-hours guard must not apply.
+            # The quote lookup is keyed by the symbol actually being traded, and
+            # an OCC symbol has no entry: for a contract the fallback `d.price`
+            # is the debit, which is precisely what the option gate reads (its
+            # caps are premium dollars — no share price, no underlying volume —
+            # and it takes no view on the session), so a missing quote there is
+            # harmless and only means "no share quote" for everything else.
             q = market.quotes.get(d.symbol, {})
             return RiskContext(
                 nav=portfolio.nav,
@@ -389,7 +473,12 @@ class Orchestrator:
                 portfolio,
                 prices,
                 market_open=market.market_open,
-                exclude={decision.symbol},
+                # Exclude the underlying as well: an option decision's symbol is
+                # the contract, and excluding only that would let the same idea
+                # come straight back as its underlying.
+                exclude={decision.symbol}
+                | ({decision.option.underlying} if decision.option else set()),
+                options=mandate,
             )
             if alternative is not None:
                 log(
@@ -475,6 +564,58 @@ class Orchestrator:
             exits=exits,
         )
 
+    def _option_mandate(self):
+        """The option mandate for this cycle, or None when options are not armed.
+
+        Two switches have to agree: the deployment flag and the risk gate's own
+        options block. A deployment can therefore arm the code path in staging
+        and still have the gate refuse every option trade, and the other way
+        round. Either one off means every idea is expressed in its underlying —
+        exactly what the system did before options existed.
+        """
+        settings = get_settings()
+        limits = getattr(self.risk, "limits", None)
+        if not bool(getattr(settings, "options_enabled", False)):
+            return None
+        if limits is None or not getattr(limits, "options_enabled", False):
+            return None
+
+        from .decision import OptionMandate
+        from ..services.market_data import options_select
+
+        def resolve(
+            underlying: str,
+            right: str,
+            spot: float,
+            max_cost: float,
+            target_dte: int | None = None,
+        ):
+            # The model delta needs the underlying's own realized vol, and a
+            # synthetic series is not a vol — realized_volatility answers None
+            # there, which makes the selector skip greeks-less contracts rather
+            # than invent one.
+            vol = options_select.realized_volatility(underlying)
+            return options_select.select(
+                underlying,
+                spot,
+                right,
+                vol=vol,
+                dte_min=limits.min_option_dte,
+                dte_max=limits.max_option_dte,
+                # The idea's holding period: the expiry bought is the one that
+                # outlives the thesis, not the front week.
+                target_dte=target_dte,
+                min_open_interest=limits.min_option_open_interest,
+                max_spread_pct=limits.max_option_spread_pct,
+                max_cost=max_cost,
+            )
+
+        return OptionMandate(
+            resolve=resolve,
+            premium_pct=limits.max_option_premium_pct,
+            max_contracts=limits.max_option_contracts,
+        )
+
     def _basket_legs(self, report) -> list:
         """Gated basket legs, or [] when the feature is off or the agent has none.
 
@@ -491,7 +632,13 @@ class Orchestrator:
         except Exception:  # noqa: BLE001 — a failed basket must not kill the loop
             logger.warning("basket proposal failed; continuing without it", exc_info=True)
             return []
-        return [leg for leg in legs if leg.backtest_passed and leg.target_weight > 0]
+        return [
+            leg
+            for leg in legs
+            if leg.backtest_passed
+            and leg.target_weight > 0
+            and not overrides.is_blocked(leg.symbol)
+        ]
 
     def _run_basket_leg(
         self,
@@ -514,7 +661,10 @@ class Orchestrator:
         from ..services import exit_plan
 
         prices = {sym: float(q.get("price", 100.0)) for sym, q in market.quotes.items()}
-        held_value = {pos.symbol: abs(pos.quantity * pos.price) for pos in portfolio.positions}
+        held_value = {
+            pos.symbol: position_notional(pos.symbol, pos.quantity, pos.price)
+            for pos in portfolio.positions
+        }
 
         leg = None
         plan = None
@@ -644,6 +794,9 @@ class Orchestrator:
             from ..services import exit_plan
 
             entry = float(getattr(fill, "fill_price", 0.0) or decision.price)
+            # Duck-typed decisions in tests and older callers predate the field;
+            # an absent instrument is an equity, never a contract.
+            instrument = getattr(decision, "instrument", "equity") or "equity"
             stop = decision.stop_loss
             target = decision.target
             if not (entry > 0 and stop and target):
@@ -679,6 +832,8 @@ class Orchestrator:
                     peak=round(peak, 4),
                     news_score=decision.news_score,
                     history=list(prior.history),
+                    instrument=prior.instrument,
+                    expiry=prior.expiry,
                 )
                 exit_plan.record(
                     plan,
@@ -693,7 +848,15 @@ class Orchestrator:
                 entry=entry,
                 stop=stop,
                 target=target,
-                atr=decision.atr or exit_plan.daily_move(decision.symbol, entry),
+                atr=decision.atr
+                or (
+                    # No bar history exists for an OCC symbol, so the option's
+                    # own scale stands in for the daily range rather than asking
+                    # the universe service for a ticker it has never heard of.
+                    entry * exit_plan.OPTION_DAILY_MOVE
+                    if instrument == "option"
+                    else exit_plan.daily_move(decision.symbol, entry)
+                ),
                 risk_per_unit=decision.risk_per_unit or abs(entry - stop),
                 quantity=decision.quantity,
                 opened_at=datetime.now(timezone.utc).isoformat(),
@@ -701,6 +864,12 @@ class Orchestrator:
                 max_hold_days=decision.max_hold_days,
                 peak=entry,
                 news_score=decision.news_score,
+                # A contract's plan carries the two fields a share plan has no
+                # use for: the instrument, so the manager reviews it as premium
+                # rather than as a price, and the expiry, which is the deadline
+                # the day count cannot express.
+                instrument=instrument,
+                expiry=getattr(getattr(decision, "option", None), "expiry", None),
             )
             exit_plan.record(plan, f"opened {decision.quantity:g} at {entry:g}")
             exit_plan.save(plan)

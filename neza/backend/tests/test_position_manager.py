@@ -11,11 +11,13 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.agents.manager import PositionManagerAgent
-from app.brokers import PaperBroker
+from app.brokers import BrokerPosition, BrokerUnavailable, PaperBroker
+from app.brokers.base import BrokerOrder
 from app.db import init_db
-from app.schemas.agent import Order, Side
+from app.schemas.agent import Fill, Order, OrderStatus, Side
 from app.services import exit_plan
 from app.services import flags as flag_store
+from app.services.market_data import options as options_feed
 
 # Captured at import, which happens before the root conftest's autouse fixture
 # replaces them. The suite stubs the flag store out so no test touches the real
@@ -181,6 +183,42 @@ def test_flat_position_is_left_alone() -> None:
     assert PositionManagerAgent(broker=broker).manage(prices={"ETH/USD": TARGET}) == []
 
 
+def test_a_plan_for_a_symbol_nothing_holds_is_dropped() -> None:
+    """A plan outlives its position otherwise, and the dashboard draws its levels.
+
+    A close this agent performs clears the plan itself. A position that ended at
+    the venue's own stop, or in a flatten, did not: four stale plans had piled
+    up, so `/api/portfolio/exit-plans` listed ten plans for six positions.
+    """
+    broker = _broker()                                   # holds ETH/USD only
+    _save_plan()
+    _save_plan(
+        symbol="JNJ",
+        entry=150.0,
+        stop=140.0,
+        target=170.0,
+        atr=5.0,
+        risk_per_unit=10.0,
+        quantity=0.2,
+    )
+    assert exit_plan.load("JNJ") is not None
+
+    PositionManagerAgent(broker=broker).manage(prices={"ETH/USD": ENTRY})
+
+    assert exit_plan.load("JNJ") is None, "a plan with no position behind it is noise"
+    assert exit_plan.load("ETH/USD") is not None, "the held position keeps its contract"
+
+
+def test_an_orphan_plan_is_dropped_even_when_nothing_needs_doing() -> None:
+    """Pruning is a book read, not a side effect of an action being taken."""
+    broker = PaperBroker()                               # nothing held at all
+    _save_plan(symbol="XOM", entry=110.0, stop=100.0, target=130.0, atr=4.0, risk_per_unit=10.0)
+
+    PositionManagerAgent(broker=broker).manage()
+
+    assert exit_plan.load("XOM") is None
+
+
 def test_a_plan_without_a_resting_stop_is_re_armed() -> None:
     """A record of a stop is not a stop.
 
@@ -247,4 +285,472 @@ def test_a_stop_within_a_hair_of_the_position_is_left_alone() -> None:
 
     assert actions == []
     assert len(_resting_stops(broker)) == 1
+
+
+class _ShutVenueBroker(PaperBroker):
+    """A book with an order resting at the venue because the market is shut.
+
+    Alpaca holds every share a resting sell covers, so a stop armed against the
+    position that order is closing is answered 403 "insufficient qty available
+    for order" — which four positions logged once a minute for an hour and a
+    half after the operator closed them pre-open.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(max_fill_per_order=1000)
+        self.resting: list[BrokerOrder] = []
+        self.arm_attempts: list[str] = []
+
+    def place_protective_stop(self, symbol: str, quantity: float, stop_price: float):
+        self.arm_attempts.append(symbol)
+        raise BrokerUnavailable("Alpaca POST /v2/orders -> 403: insufficient qty available")
+
+    def get_orders(self, status: str = "all", limit: int = 50):
+        if status == "open":
+            return list(self.resting)
+        return super().get_orders(status=status, limit=limit)
+
+    def rest_sell(self, order_type: str, quantity: float = 0.04) -> None:
+        self.resting.append(
+            BrokerOrder(
+                id="close_1",
+                symbol="ETH/USD",
+                side="sell",
+                quantity=quantity,
+                type=order_type,
+                time_in_force="day",
+                status="accepted",
+                submitted_at=datetime.now(timezone.utc).isoformat(),
+            )
+        )
+
+
+def _shut_venue() -> _ShutVenueBroker:
+    broker = _ShutVenueBroker()
+    broker.place_order(Order(symbol="ETH/USD", side=Side.BUY, quantity=0.04, reference_price=ENTRY))
+    _save_plan()
+    return broker
+
+
+def test_a_close_working_at_the_venue_is_left_alone() -> None:
+    """An exit in flight is not a position to protect, it is a position leaving.
+
+    Arming a stop for it is refused 403 on every cycle, and a second exit would
+    sell the position twice if both happened to fill.
+    """
+    broker = _shut_venue()
+    broker.rest_sell("market")
+
+    actions = PositionManagerAgent(broker=broker).manage(prices={"ETH/USD": ENTRY})
+
+    assert actions == [], "nothing to do for a position already on its way out"
+    assert broker.arm_attempts == [], "arming against a working close is a 403 every cycle"
+
+
+def test_a_resting_take_profit_does_not_hold_the_stop_back() -> None:
+    """A limit sell is the target, not the exit: it leaves the downside open."""
+    broker = _shut_venue()
+    broker.rest_sell("limit")
+
+    PositionManagerAgent(broker=broker).manage(prices={"ETH/USD": ENTRY})
+
+    assert broker.arm_attempts == ["ETH/USD"], "the stop must still be armed"
+
+
+class _DustBroker(_ShutVenueBroker):
+    """A book whose only row is the residue a fully sold crypto position leaves."""
+
+    def get_positions(self):
+        return [
+            BrokerPosition(
+                symbol="XRPUSD",
+                quantity=1e-09,
+                avg_entry_price=2.0,
+                market_value=0.0,
+                asset_class="crypto",
+            )
+        ]
+
+
+def test_dust_left_by_a_full_sell_is_not_a_position() -> None:
+    """A sold crypto position leaves 1e-09 behind, and the venue calls it nothing.
+
+    Alpaca truncates qty to eight decimals, so an order for 1e-09 is sent as
+    "0" and refused 422 "qty must be > 0" — every tick, indefinitely, because a
+    strict `<` let the residue through as held while the plan pruner compared
+    inclusively and had already called the symbol flat. XRP sat in exactly that
+    state after being sold out, warning once a minute.
+    """
+    broker = _DustBroker()
+    _save_plan(symbol="XRP/USD")
+
+    actions = PositionManagerAgent(broker=broker).manage(prices={"XRP/USD": ENTRY})
+
+    assert actions == [], "dust is nothing to manage"
+    assert broker.arm_attempts == [], "an order for 1e-09 is a 422, not a stop"
+    assert exit_plan.load("XRP/USD") is None, "and the plan it left is an orphan"
+
+
+# --- a long contract ---------------------------------------------------------
+#
+# An option has no resting leg at either venue — no stop to place, no target to
+# leave behind — so every exit below is an order this manager sends itself. The
+# contract also carries its own deadline: expiry is not a preference but the day
+# an in-the-money contract would be exercised into shares nobody sized.
+
+OPTION = "AAPL261218C00200000"
+OPTION_EXPIRY = datetime(2026, 12, 18, tzinfo=timezone.utc)
+OPTION_DEBIT = 500.0       # dollars per contract — the plan's unit
+OPTION_ENTRY_PS = 5.0      # per share — the venue's unit
+
+
+def _option_now() -> datetime:
+    """Two months before expiry: no deadline anywhere near."""
+    return datetime(2026, 10, 1, tzinfo=timezone.utc)
+
+
+def _option_plan(**overrides) -> exit_plan.ExitPlan:
+    fields = dict(
+        symbol=OPTION,
+        side="buy",
+        entry=OPTION_DEBIT,
+        stop=OPTION_DEBIT * (1.0 - exit_plan.OPTION_STOP_R),      # 250
+        target=OPTION_DEBIT * (1.0 + exit_plan.OPTION_TARGET_R),  # 1000
+        atr=OPTION_DEBIT * exit_plan.OPTION_DAILY_MOVE,
+        risk_per_unit=OPTION_DEBIT * exit_plan.OPTION_STOP_R,
+        quantity=3.0,
+        opened_at=_option_now().isoformat(),
+        max_hold_days=30,
+        peak=OPTION_DEBIT,
+        instrument="option",
+        expiry="2026-12-18",
+    )
+    fields.update(overrides)
+    plan = exit_plan.ExitPlan(**fields)
+    exit_plan.save(plan)
+    return plan
+
+
+class _OptionBook:
+    """A venue holding one contract at a chosen mark (dollars per contract).
+
+    Both legs are recorded rather than raised, so a manager that wrongly tried
+    to rest a stop on a contract is caught by an assertion instead of a log line.
+    """
+
+    name = "option_book"
+
+    def __init__(
+        self, mark: float, quantity: float = 3.0, avg_entry: float = OPTION_ENTRY_PS
+    ) -> None:
+        self.mark = mark
+        self.quantity = quantity
+        self.avg_entry = avg_entry
+        self.orders: list = []
+        self.stops: list = []
+        self.targets: list = []
+
+    def get_positions(self) -> list[BrokerPosition]:
+        if not self.quantity:
+            return []
+        return [
+            BrokerPosition(
+                symbol=OPTION,
+                quantity=self.quantity,
+                avg_entry_price=self.avg_entry,
+                market_value=round(self.mark * self.quantity, 2),
+            )
+        ]
+
+    def place_order(self, order) -> Fill:
+        sold = min(order.quantity, self.quantity)
+        self.quantity -= sold
+        self.orders.append(order)
+        # A fill reports dollars per contract, like both real brokers.
+        return Fill(
+            order_id=order.order_id,
+            symbol=order.symbol,
+            side=order.side,
+            quantity=sold,
+            fill_price=self.mark,
+            slippage_bps=0.0,
+            status=OrderStatus.FILLED,
+        )
+
+    def get_orders(self, status: str = "all", limit: int = 50) -> list:
+        return []
+
+    def cancel_order(self, order_id: str) -> bool:
+        return True
+
+    def place_protective_stop(self, symbol: str, quantity: float, price: float):
+        self.stops.append((symbol, quantity, price))
+
+    def place_take_profit(self, symbol: str, quantity: float, price: float):
+        self.targets.append((symbol, quantity, price))
+
+
+def test_an_unmanaged_contract_is_adopted_with_a_premium_stop_and_target() -> None:
+    """The venue's per-share entry is multiplied exactly once — at adoption."""
+    broker = _OptionBook(mark=OPTION_DEBIT)
+    actions = PositionManagerAgent(broker=broker).manage(
+        # A quote for the OCC symbol is ignored: an OCC symbol has no bar feed,
+        # so the only honest price is the venue's own mark.
+        prices={OPTION: 1.0, "AAPL": 200.0},
+        now=_option_now(),
+    )
+
+    assert [a.action for a in actions] == ["protect"]
+    assert actions[0].price == pytest.approx(OPTION_DEBIT)
+    assert "adopted unmanaged contract" in actions[0].reason
+
+    plan = exit_plan.load(OPTION)
+    assert plan is not None
+    assert plan.entry == pytest.approx(OPTION_DEBIT)     # $5.00/share × 100, once
+    assert plan.stop == pytest.approx(OPTION_DEBIT * 0.5)
+    assert plan.target == pytest.approx(OPTION_DEBIT * 2.0)
+    assert plan.instrument == "option"
+    assert plan.expiry == "2026-12-18"
+    # Nothing was rested: a contract has nowhere to rest a leg.
+    assert broker.orders == [] and broker.stops == [] and broker.targets == []
+
+
+def test_a_premium_below_half_the_debit_is_closed() -> None:
+    _option_plan()
+    broker = _OptionBook(mark=240.0)          # below the 250 premium stop
+    actions = PositionManagerAgent(broker=broker).manage(now=_option_now())
+
+    assert [a.action for a in actions] == ["stop_out"]
+    assert actions[0].quantity == pytest.approx(3.0)
+    order = broker.orders[0]
+    assert order.side == Side.SELL
+    # The outbound half of the one conversion: $240 per contract is a $2.40
+    # quote per share, and the paper venue fills at whatever it is handed.
+    assert order.reference_price == pytest.approx(2.4)
+    assert order.time_in_force == "day"
+    assert exit_plan.load(OPTION) is None      # flat → no orphan plan left behind
+
+
+def test_a_double_closes_the_contract_at_the_market() -> None:
+    _option_plan()
+    broker = _OptionBook(mark=1000.0)         # the target
+    actions = PositionManagerAgent(broker=broker).manage(now=_option_now())
+
+    assert [a.action for a in actions] == ["target"]
+    order = broker.orders[0]
+    assert order.order_type == "market"       # a resting limit would miss and linger
+    assert order.quantity == pytest.approx(3.0)
+    assert order.reference_price == pytest.approx(10.0)
+
+
+def test_a_contract_inside_the_expiry_buffer_is_closed_before_it_can_be_exercised() -> None:
+    _option_plan()
+    broker = _OptionBook(mark=600.0)          # winning, neither stop nor target hit
+    actions = PositionManagerAgent(broker=broker).manage(now=OPTION_EXPIRY - timedelta(days=1))
+
+    assert [a.action for a in actions] == ["expiry"]
+    assert "1d to expiry" in actions[0].reason
+    assert len(broker.orders) == 1
+    assert broker.quantity == 0.0
+
+
+def test_expiry_day_is_a_hard_close() -> None:
+    _option_plan()
+    broker = _OptionBook(mark=900.0)
+    actions = PositionManagerAgent(broker=broker).manage(now=OPTION_EXPIRY)
+
+    assert [a.action for a in actions] == ["expiry"]
+    assert "expires today" in actions[0].reason
+    assert broker.quantity == 0.0
+
+
+def test_a_stale_contract_is_closed_on_its_time_stop() -> None:
+    _option_plan(opened_at=(_option_now() - timedelta(days=40)).isoformat(), max_hold_days=30)
+    broker = _OptionBook(mark=550.0)
+    actions = PositionManagerAgent(broker=broker).manage(now=_option_now())
+
+    assert [a.action for a in actions] == ["time_stop"]
+    assert "40.0d" in actions[0].reason
+
+
+def test_a_quiet_cycle_sends_nothing_and_rests_nothing() -> None:
+    _option_plan()
+    broker = _OptionBook(mark=550.0)          # between the stop and the target
+    actions = PositionManagerAgent(broker=broker).manage(now=_option_now())
+
+    assert actions == []
+    assert broker.orders == [] and broker.stops == [] and broker.targets == []
+
+
+def test_arming_a_contract_is_a_no_op_rather_than_a_failed_replace() -> None:
+    """The venue refuses a leg on a contract, so arming asks for none."""
+    plan = _option_plan()
+    broker = _OptionBook(mark=OPTION_DEBIT)
+    PositionManagerAgent(broker=broker)._arm(OPTION, plan, 3.0, OPTION_DEBIT)
+
+    assert broker.stops == [] and broker.targets == [] and broker.orders == []
+
+
+# --- taking the profit -------------------------------------------------------
+# Waiting for the double is how a winner becomes a loser: theta is charged daily
+# and a contract that has paid can go back to zero while the market is shut. So
+# the contract ladder is the share ladder read in premium — bank at +1R (a 50%
+# gain), leave the rest on a stop at the debit, and let that run to the double.
+
+
+def test_a_half_gain_banks_contracts_and_moves_the_stop_to_the_debit() -> None:
+    plan = _option_plan()                     # 3 contracts at a $500 debit
+    broker = _OptionBook(mark=750.0)          # +1R: premium 50% above the debit
+    actions = PositionManagerAgent(broker=broker).manage(now=_option_now())
+
+    assert [a.action for a in actions] == ["partial"]
+    # Half of three contracts, rounded down: a contract cannot be split.
+    assert actions[0].quantity == pytest.approx(1.0)
+    order = broker.orders[0]
+    assert order.side == Side.SELL
+    assert order.quantity == pytest.approx(1.0)
+    assert order.reference_price == pytest.approx(7.5)    # $750/contract per share
+    assert order.time_in_force == "day"
+    assert broker.quantity == pytest.approx(2.0)
+
+    after = exit_plan.load(OPTION)
+    assert after is not None
+    assert after.partial_done is True
+    assert after.stop == pytest.approx(plan.entry)        # breakeven on the rest
+    assert "banked 1 at 1.00R" in after.history[-1]
+
+
+def test_a_single_contract_is_banked_whole_at_a_half_gain() -> None:
+    """There is nothing to halve, so the +1R rule takes the whole contract."""
+    _option_plan(quantity=1.0)
+    broker = _OptionBook(mark=750.0, quantity=1.0)
+    actions = PositionManagerAgent(broker=broker).manage(now=_option_now())
+
+    assert [a.action for a in actions] == ["partial"]
+    assert actions[0].quantity == pytest.approx(1.0)
+    assert broker.quantity == 0.0
+    assert exit_plan.load(OPTION) is None      # nothing left to manage
+
+
+def test_the_banked_remainder_is_not_banked_twice_and_still_targets() -> None:
+    _option_plan()
+    broker = _OptionBook(mark=750.0)
+    agent = PositionManagerAgent(broker=broker)
+    agent.manage(now=_option_now())           # the bank
+    assert len(broker.orders) == 1
+
+    broker.mark = 800.0                       # still +1R, but already banked
+    assert agent.manage(now=_option_now()) == []
+    assert len(broker.orders) == 1
+
+    broker.mark = 1000.0                      # the double closes what is left
+    actions = agent.manage(now=_option_now())
+    assert [a.action for a in actions] == ["target"]
+    assert actions[0].quantity == pytest.approx(2.0)
+    assert broker.quantity == 0.0
+
+
+def test_the_banked_remainder_exits_at_the_debit_rather_than_at_a_loss() -> None:
+    """After the bank the stop is the debit: a turn-round costs nothing."""
+    _option_plan()
+    broker = _OptionBook(mark=750.0)
+    agent = PositionManagerAgent(broker=broker)
+    agent.manage(now=_option_now())
+
+    broker.mark = 450.0                       # under the breakeven stop
+    actions = agent.manage(now=_option_now())
+    assert [a.action for a in actions] == ["stop_out"]
+    assert actions[0].quantity == pytest.approx(2.0)
+    assert broker.quantity == 0.0
+    assert exit_plan.load(OPTION) is None
+
+
+class _RefusingBook(_OptionBook):
+    """A venue that refuses every sell — the exit is sent and does not fill."""
+
+    def place_order(self, order) -> Fill:
+        self.orders.append(order)
+        return Fill(
+            order_id=order.order_id,
+            symbol=order.symbol,
+            side=order.side,
+            quantity=0.0,
+            fill_price=0.0,
+            slippage_bps=0.0,
+            status=OrderStatus.REJECTED,
+        )
+
+
+def test_a_bank_that_does_not_fill_is_retried_on_the_next_cycle() -> None:
+    plan = _option_plan()
+    broker = _RefusingBook(mark=750.0)
+    actions = PositionManagerAgent(broker=broker).manage(now=_option_now())
+
+    assert [a.action for a in actions] == ["partial"]
+    assert "not filled" in actions[0].reason
+    assert broker.quantity == pytest.approx(3.0)          # nothing was sold
+    retry = exit_plan.load(OPTION)
+    assert retry is not None and retry.partial_done is False
+    assert retry.stop == pytest.approx(plan.stop)         # stop not moved yet
+
+
+# --- the premium, every cycle ------------------------------------------------
+# The venue's own valuation is the mark, and it is read fresh every cycle. When
+# it is missing the chain answers instead: a contract nobody can price is a
+# contract nobody manages, and that is the one outcome a premium stop exists to
+# prevent.
+
+
+class _ValuelessBook(_OptionBook):
+    """A venue that reports the contract without valuing it."""
+
+    def get_positions(self) -> list[BrokerPosition]:
+        if not self.quantity:
+            return []
+        return [
+            BrokerPosition(
+                symbol=OPTION,
+                quantity=self.quantity,
+                avg_entry_price=self.avg_entry,
+                market_value=0.0,
+            )
+        ]
+
+
+def _quoted(bid: float, ask: float) -> options_feed.OptionContract:
+    return options_feed.OptionContract(
+        symbol=OPTION,
+        underlying="AAPL",
+        expiry="2026-12-18",
+        right="call",
+        strike=200.0,
+        bid=bid,
+        ask=ask,
+    )
+
+
+def test_a_contract_the_venue_has_not_valued_is_priced_from_the_chain(monkeypatch) -> None:
+    _option_plan()
+    broker = _ValuelessBook(mark=240.0)      # under the 250 premium stop
+    monkeypatch.setattr(
+        options_feed, "quotes_for_expiry", lambda *a, **k: [_quoted(2.3, 2.5)]
+    )
+
+    actions = PositionManagerAgent(broker=broker).manage(now=_option_now())
+
+    assert [a.action for a in actions] == ["stop_out"]
+    # Mid of 2.30/2.50 is 2.40 a share, i.e. $240 a contract — the plan's unit.
+    assert actions[0].price == pytest.approx(240.0)
+    assert broker.orders[0].reference_price == pytest.approx(2.4)
+    assert exit_plan.load(OPTION) is None
+
+
+def test_a_contract_with_no_quote_anywhere_keeps_its_plan_for_the_next_cycle(monkeypatch) -> None:
+    _option_plan()
+    broker = _ValuelessBook(mark=240.0)
+    monkeypatch.setattr(options_feed, "quotes_for_expiry", lambda *a, **k: [])
+
+    assert PositionManagerAgent(broker=broker).manage(now=_option_now()) == []
+    assert broker.orders == []
+    assert exit_plan.load(OPTION) is not None     # the position is not forgotten
 

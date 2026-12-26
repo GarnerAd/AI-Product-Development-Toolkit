@@ -19,6 +19,16 @@ This agent closes that gap. Each cycle, for every open position:
 * **a position without a stop** (manual, legacy, or a failed placement) → adopt
   it and put one on.
 
+An option position is the one contract the venue will not take a resting leg
+for, so it is managed entirely in-loop: the plan is written in dollars per
+contract (entry = the debit, 1R = half of it), the exits are the same stop and
+target, and the clock is the contract's own expiry rather than a day count —
+Alpaca exercises anything that finishes a cent in the money, so a contract still
+open on its last day is a share position nobody chose. The winner's path is the
+same ladder: at +1R (a 50% premium gain) half the contracts are banked and the
+rest moves to a breakeven stop, because a premium that has paid can go back to
+zero while the market is shut.
+
 Every sell is reduce-only: the quantity is clamped to what the broker says is
 held, and a position that is already flat is never sold. Orders are cancelled
 before a replacement is placed, so two legs can never quote different quantities
@@ -30,10 +40,23 @@ import logging
 from datetime import datetime, timezone
 
 from ..brokers import BrokerUnavailable, get_broker
-from ..schemas.agent import AgentRole, ExitAction, Order, Side
+from ..schemas.agent import (
+    CONTRACT_MULTIPLIER,
+    AgentRole,
+    ExitAction,
+    Order,
+    OCC_RE,
+    Side,
+    is_option_symbol,
+)
 from ..services import exit_plan
 from ..services.market_data.bars import bar_symbol
-from ..services.protection import bare_symbol, clear_exit_orders
+from ..services.protection import (
+    DUST_QTY,
+    bare_symbol,
+    clear_exit_orders,
+    working_close_coverage,
+)
 from .base import BaseAgent
 
 logger = logging.getLogger(__name__)
@@ -78,19 +101,61 @@ class PositionManagerAgent(BaseAgent):
 
         actions: list[ExitAction] = []
         for position in positions:
-            if abs(position.quantity) < 1e-9:
+            if abs(position.quantity) <= DUST_QTY:
                 continue
-            symbol = bar_symbol(position.symbol, position.asset_class)
-            price = prices.get(symbol)
+            is_option = is_option_symbol(position.symbol)
+            # An OCC symbol is already its own market-data key: it has no quote
+            # cache entry and no bar feed, so the only price for it is the
+            # broker's own mark.
+            symbol = position.symbol if is_option else bar_symbol(position.symbol, position.asset_class)
+            price = None if is_option else prices.get(symbol)
             if not price or price <= 0:
-                price = self._mark(symbol, position)
+                price = self._mark_option(position) if is_option else self._mark(symbol, position)
             if not price or price <= 0:
+                continue
+            if self._closing(symbol):
+                # An exit is already working at the venue — the operator's close,
+                # resting until the open. Alpaca holds every share a resting sell
+                # covers, so arming a stop against it is answered 403
+                # "insufficient qty available for order" every single cycle, and
+                # sending a second exit would sell the position twice if both
+                # filled. Four positions sat in that state for an hour and a half
+                # after being closed pre-open. If the working order lapses
+                # unfilled, the next cycle finds nothing here and re-arms.
+                logger.debug("leaving %s alone: a close is already working at the venue", symbol)
                 continue
             try:
-                actions.extend(self._review(position, symbol, price, news_scores, now))
+                if is_option:
+                    actions.extend(self._review_option(position, symbol, price, news_scores, now))
+                else:
+                    actions.extend(self._review(position, symbol, price, news_scores, now))
             except Exception:  # noqa: BLE001 — one bad position must not stop the rest
                 logger.warning("position manager: review of %s failed", symbol, exc_info=True)
+        # The book is the authority on what is held, so it is also the authority
+        # on which plans are still live. Only a close this agent performs itself
+        # clears a plan; a position that ended at the venue's own stop, or in a
+        # flatten, left its flag behind for good.
+        self._prune_orphan_plans(positions)
         return actions
+
+    def _prune_orphan_plans(self, positions) -> None:
+        """Forget plans for symbols the book no longer holds.
+
+        Four of them had piled up (ETH/USD, JNJ, NVDA, XOM), so
+        `/api/portfolio/exit-plans` listed ten plans for six positions and the
+        dashboard drew stop and target levels for symbols nothing was holding.
+        """
+        held = {
+            exit_plan.bare(position.symbol)
+            for position in positions
+            if abs(getattr(position, "quantity", 0.0) or 0.0) > DUST_QTY
+        }
+        for row in exit_plan.list_plans():
+            symbol = row.get("symbol")
+            if not symbol or exit_plan.bare(symbol) in held:
+                continue
+            exit_plan.clear(symbol)
+            logger.info("exit plan dropped — nothing held in %s", symbol)
 
     # --- one position ---------------------------------------------------
     def _review(self, position, symbol: str, price: float, news_scores: dict, now: datetime) -> list[ExitAction]:
@@ -161,7 +226,7 @@ class PositionManagerAgent(BaseAgent):
         twice what is held.
         """
         held = self._held(symbol)
-        if held is None or held <= 1e-9:
+        if held is None or held <= DUST_QTY:
             # Unknown book, or already flat: neither is a position to protect.
             return []
         covered = self._stop_coverage(symbol)
@@ -197,6 +262,187 @@ class PositionManagerAgent(BaseAgent):
                 reason=note,
             )
         ]
+
+    # --- one option position --------------------------------------------
+    def _review_option(self, position, symbol: str, price: float, news_scores: dict, now: datetime) -> list[ExitAction]:
+        """Review a long contract. `price` and the plan are dollars per contract.
+
+        The same plan shape as a share position, read in the option's units:
+        entry = the debit, stop = half of it, target = a double, and at +1R the
+        bank that takes the profit off the table. What is absent is everything
+        that assumes a resting leg — there is nowhere to rest one — so every
+        exit here is an order this agent sends on the cycle it sees the premium,
+        and the position is therefore never left with an exit the venue silently
+        dropped.
+        """
+        plan = exit_plan.load(symbol)
+        if plan is None:
+            plan = self._adopt_option(position, symbol, price)
+            if plan is None:
+                return []
+            return [
+                ExitAction(
+                    symbol=symbol,
+                    action="protect",
+                    price=round(price, 4),
+                    stop=plan.stop,
+                    r_multiple=round(plan.r_multiple(price), 2),
+                    reason=f"adopted unmanaged contract; stop {plan.stop:g}, target {plan.target:g}",
+                )
+            ]
+
+        held = abs(position.quantity)
+        peak = plan.new_peak(price)
+        if peak != plan.peak:
+            plan.peak = round(peak, 4)
+
+        # A long option's stop is not a resting order, so a breach is only ever
+        # acted on here — which makes the share path's "has it traded past the
+        # stop" buffer meaningless: there is no venue leg to race.
+        if price <= plan.stop:
+            return [self._close(symbol, held, price, "stop_out", plan, f"premium {price:g} below stop {plan.stop:g}")]
+        if news_scores.get(symbol, 0.0) <= NEWS_EXIT:
+            return [self._close(symbol, held, price, "news_exit", plan, f"news score {news_scores[symbol]:+.2f}")]
+        if plan.target_hit(price):
+            return [self._close(symbol, held, price, "target", plan, f"target {plan.target:g} reached")]
+        days_left = self._days_to_expiry(symbol, plan, now)
+        if days_left is not None and days_left <= exit_plan.EXPIRY_BUFFER_DAYS:
+            # The hard deadline, not a preference: a contract held into expiry
+            # is exercised if it finishes a cent in the money, which turns an
+            # option trade into a share position nobody sized.
+            note = (
+                "expires today — an ITM contract is exercised at the close"
+                if days_left <= 0
+                else f"{days_left:.0f}d to expiry, inside the {exit_plan.EXPIRY_BUFFER_DAYS}d buffer"
+            )
+            return [self._close(symbol, held, price, "expiry", plan, note)]
+        if plan.time_stop_hit(now):
+            return [
+                self._close(
+                    symbol, held, price, "time_stop", plan,
+                    f"held {plan.age_days(now):.1f}d > {plan.max_hold_days}d",
+                )
+            ]
+
+        # Nothing has fired yet: the position is still working. The winner's
+        # path is the one place a profit is taken before the target, and it
+        # persists the plan itself — a bank that sells the last contract clears
+        # it, and saving afterwards would write the cleared plan back.
+        return self._manage_option_winner(symbol, plan, held, price)
+
+    def _manage_option_winner(self, symbol: str, plan: exit_plan.ExitPlan, held: float, price: float) -> list[ExitAction]:
+        """Take the profit once the contract is up 1R — it will not wait for 2R.
+
+        A long option is the one position where waiting for the target is a
+        decision to give money back: theta is charged every day and a contract
+        that has doubled can halve before the next cycle. So at +1R — a premium
+        50% above the debit — the gain is realised: half the contracts are sold
+        (a single contract cannot be halved, so it is sold whole), and the stop
+        on whatever is left moves up to the debit. The remainder then runs to
+        the target with nothing left to lose: the share ladder's "bank half,
+        move to breakeven" read in premium.
+
+        Runs on every cycle the rest of the review did not close the position
+        for, and banks only once: `partial_done` is what stops the second sale.
+        """
+        r = plan.r_multiple(price)
+        if r < exit_plan.PARTIAL_AT_R or plan.partial_done:
+            exit_plan.save(plan)
+            return []
+        quantity = plan.option_bank_quantity(held)
+        if quantity <= 0:
+            exit_plan.save(plan)
+            return []
+
+        action = self._sell(
+            symbol,
+            quantity,
+            price,
+            "partial",
+            plan,
+            f"{r:.2f}R — banking {quantity:g} of {held:g} contract(s) at {price:g}",
+        )
+        if action.quantity <= 0:
+            # The exit did not fill — venue shut, wash refusal, quote gone.
+            # Nothing was sold, so the rule still stands: the next cycle retries.
+            exit_plan.save(plan)
+            return [action]
+
+        plan.partial_done = True
+        remainder = max(held - action.quantity, 0.0)
+        if remainder <= DUST_QTY:
+            # The whole position was the bank; there is no contract left to manage.
+            exit_plan.clear(symbol)
+            return [action]
+        # What is left can now only be given back as a winner: the stop is the
+        # debit, so a contract that turns round exits at zero rather than at a
+        # loss this plan never agreed to.
+        plan.stop = round(plan.entry, 4)
+        exit_plan.record(plan, f"banked {action.quantity:g} at {r:.2f}R; stop → {plan.stop:g}")
+        exit_plan.save(plan)
+        return [action]
+
+    def _adopt_option(self, position, symbol: str, price: float) -> exit_plan.ExitPlan | None:
+        """Give a contract we did not open the same premium stop and target.
+
+        The venue's `avg_entry_price` is per share while every option number in
+        this system is per contract, so the entry is multiplied exactly once —
+        here, at the boundary where the venue's number comes in.
+        """
+        entry_per_share = position.avg_entry_price or (price / CONTRACT_MULTIPLIER)
+        entry = round(entry_per_share * CONTRACT_MULTIPLIER, 4)
+        if entry <= 0:
+            return None
+        plan = exit_plan.ExitPlan(
+            symbol=symbol,
+            side="buy",
+            entry=entry,
+            stop=round(entry * (1.0 - exit_plan.OPTION_STOP_R), 4),
+            target=round(entry * (1.0 + exit_plan.OPTION_TARGET_R), 4),
+            atr=round(entry * exit_plan.OPTION_DAILY_MOVE, 6),
+            risk_per_unit=round(entry * exit_plan.OPTION_STOP_R, 6),
+            quantity=abs(position.quantity),
+            opened_at=datetime.now(timezone.utc).isoformat(),
+            # Unknown age, so no time stop; the expiry date is read off the
+            # symbol and is a hard deadline whenever it was opened.
+            max_hold_days=0,
+            peak=round(price, 4),
+            instrument="option",
+            expiry=self._expiry_of(symbol),
+        )
+        exit_plan.record(plan, f"adopted at {price:g}; stop {plan.stop:g}, target {plan.target:g}")
+        exit_plan.save(plan)
+        return plan
+
+    @staticmethod
+    def _expiry_of(symbol: str) -> str | None:
+        """The expiry date encoded in an OCC symbol, as an ISO date."""
+        match = OCC_RE.match((symbol or "").strip().upper())
+        if not match:
+            return None
+        try:
+            expiry = datetime.strptime(match.group(2), "%y%m%d").replace(tzinfo=timezone.utc).date()
+        except ValueError:
+            return None
+        return expiry.isoformat()
+
+    def _days_to_expiry(self, symbol: str, plan: exit_plan.ExitPlan, now: datetime) -> float | None:
+        """Calendar days left before the contract expires; None if unknown.
+
+        Read from the plan when it carries one, otherwise from the symbol — a
+        plan written before the expiry was persisted would otherwise leave the
+        contract to be exercised.
+        """
+        raw = plan.expiry or self._expiry_of(symbol)
+        if not raw:
+            return None
+        try:
+            expiry = datetime.fromisoformat(str(raw)).date()
+        except ValueError:
+            return None
+        # Compare dates, not instants: an expiry is a day, and "expires today"
+        # means the day it expires, whatever the clock says.
+        return float((expiry - now.date()).days)
 
     # --- the winner's path ----------------------------------------------
     def _manage_winner(self, symbol: str, plan: exit_plan.ExitPlan, held: float, price: float, r: float) -> list[ExitAction]:
@@ -286,7 +532,7 @@ class PositionManagerAgent(BaseAgent):
             # Unknown book: keep the plan so the next cycle re-checks rather
             # than losing track of a position that may still exist.
             return action
-        if remaining <= 1e-9:
+        if remaining <= DUST_QTY:
             exit_plan.clear(symbol)
         else:
             # The close only partially filled; protect what is left.
@@ -300,7 +546,7 @@ class PositionManagerAgent(BaseAgent):
         if held is None:
             return ExitAction(symbol=symbol, action=label, price=price, reason="broker unreadable — exit NOT sent")
         quantity = min(quantity, held)
-        if quantity <= 0:
+        if quantity <= DUST_QTY:
             return ExitAction(symbol=symbol, action=label, price=price, reason="nothing held — exit NOT sent")
 
         # Cancel the legs first: they quote the pre-exit quantity and would
@@ -313,8 +559,20 @@ class PositionManagerAgent(BaseAgent):
                     symbol=symbol,
                     side=Side.SELL,
                     quantity=quantity,
+                    # Crypto has no session so it needs gtc; a contract lives for
+                    # one session so it must be day. The order stays a market
+                    # order for the same reason: a limit that misses leaves the
+                    # exit resting, and next cycle's retry would rest a second
+                    # sell against contracts that are still held.
                     time_in_force="gtc" if "/" in symbol else "day",
-                    reference_price=price,
+                    # `price` is dollars per contract; the venue quotes a
+                    # contract per share, and the paper broker fills at whatever
+                    # price it is handed. This is the outbound half of the one
+                    # conversion the platform allows — without it a paper option
+                    # exit would fill 100× too high.
+                    reference_price=(
+                        price / CONTRACT_MULTIPLIER if is_option_symbol(symbol) else price
+                    ),
                 )
             )
         except BrokerUnavailable as exc:
@@ -346,7 +604,15 @@ class PositionManagerAgent(BaseAgent):
     # --- helpers --------------------------------------------------------
     def _arm(self, symbol: str, plan: exit_plan.ExitPlan, quantity: float, price: float) -> None:
         """(Re)place the stop and profit legs for `quantity` at the plan's levels."""
-        if quantity <= 0:
+        # Dust is not a position to protect, and the venue would refuse the order
+        # anyway: an 8-decimal qty field renders 1e-09 as "0" and answers 422.
+        if quantity <= DUST_QTY:
+            return
+        if is_option_symbol(symbol):
+            # There is no resting leg to place: the venue refuses one on a
+            # contract, and both brokers raise rather than pretend. The premium
+            # stop is this agent's job on every cycle, so re-arming is a no-op
+            # rather than a failure.
             return
         clear_exit_orders(self.broker, symbol)
         # If a stop survived the sweep, placing another would sell the position
@@ -395,6 +661,17 @@ class PositionManagerAgent(BaseAgent):
             and order.side == "sell"
         )
 
+    def _closing(self, symbol: str) -> bool:
+        """True when a market closing order is already working for `symbol`.
+
+        Market orders only: a resting *limit* sell is the take-profit, which
+        leaves the downside open and must never stop the stop from being armed.
+        An unreadable book answers False — absence of evidence is not an exit,
+        and the manager's own `_has_stop` guard is what keeps a blind book from
+        doubling a stop.
+        """
+        return (working_close_coverage(self.broker, symbol) or 0.0) > 0.0
+
     def _has_stop(self, symbol: str) -> bool:
         covered = self._stop_coverage(symbol)
         # An unreadable book is treated as protected: placing another stop on a
@@ -427,6 +704,54 @@ class PositionManagerAgent(BaseAgent):
             return None
 
     @staticmethod
+    def _mark_option(position) -> float | None:
+        """A contract's mark, in dollars per contract.
+
+        The venue values an option position in dollars (contracts × 100 × the
+        per-share quote), so its market value over the contracts held is the
+        debit unit the plan is written in. When the venue carries no valuation
+        for the contract the chain's own mid is the fallback: a contract with no
+        price is a contract whose stop, bank and target are never checked, and
+        skipping it is how a winner quietly becomes worthless. There is
+        deliberately no bar fallback — an OCC symbol is not a ticker any bar
+        service can answer, and a synthetic close would be a price no one ever
+        quoted.
+        """
+        quantity = abs(position.quantity)
+        if quantity > 0 and position.market_value:
+            return abs(position.market_value) / quantity
+        return PositionManagerAgent._chain_mark(position.symbol)
+
+    @staticmethod
+    def _chain_mark(symbol: str) -> float | None:
+        """The contract's quote from the chain, in dollars per contract.
+
+        One cached request for the whole expiry, priced the way the entry was:
+        mid of bid and ask, or the last print when only one side is quoted. Any
+        failure is simply an absent mark — the caller skips the position, as it
+        did before this fallback existed.
+        """
+        match = OCC_RE.match((symbol or "").strip().upper())
+        expiry = PositionManagerAgent._expiry_of(symbol)
+        if not match or not expiry:
+            return None
+        try:
+            from ..services.market_data import options
+
+            chain = options.quotes_for_expiry(match.group(1), expiry)
+        except Exception:  # noqa: BLE001 — no quote is the same answer as no mark
+            return None
+        for contract in chain:
+            if (contract.symbol or "").strip().upper() != symbol.strip().upper():
+                continue
+            if contract.bid and contract.ask:
+                return round((contract.bid + contract.ask) / 2.0 * CONTRACT_MULTIPLIER, 4)
+            if contract.last:
+                return round(contract.last * CONTRACT_MULTIPLIER, 4)
+            return None
+        return None
+
+    @staticmethod
     def _book(symbol: str, quantity: float, price: float, strategy: str, plan: exit_plan.ExitPlan) -> None:
         """Record the exit in the trade log so realised P/L is not invisible."""
         try:
@@ -453,6 +778,10 @@ class PositionManagerAgent(BaseAgent):
                                 "stop": plan.stop,
                                 "target": plan.target,
                                 "r_multiple": round(plan.r_multiple(price), 3),
+                                # A contract's row is contracts at dollars per
+                                # contract — the same units as the entry row, so
+                                # realised P/L needs no unit check.
+                                "instrument": plan.instrument or "equity",
                             }
                         ),
                     )

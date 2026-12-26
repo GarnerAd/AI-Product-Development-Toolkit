@@ -29,6 +29,36 @@ def _plan(entry: float = 100.0, stop: float = 96.0, target: float = 110.0, side:
     )
 
 
+def test_a_repeated_note_does_not_flood_the_audit_trail() -> None:
+    """The trail is eight lines; a note that repeats must not push the rest out.
+
+    A fractional equity gets a `day` stop because Alpaca refuses GTC for one, so
+    the venue drops it overnight and the manager re-arms it every tick. Each
+    re-arm wrote the same sentence and all eight lines became that sentence.
+    """
+    plan = _plan()
+
+    for _ in range(6):
+        exit_plan.record(plan, "no stop at the venue; re-armed at 96")
+
+    assert len(plan.history) == 1
+
+    exit_plan.record(plan, "trailed stop to 98")
+    assert len(plan.history) == 2
+    assert plan.history[-1].endswith("trailed stop to 98")
+
+
+def test_distinct_notes_are_still_kept_newest_last_and_bounded() -> None:
+    plan = _plan()
+
+    for step in range(12):
+        exit_plan.record(plan, f"step {step}")
+
+    assert len(plan.history) == 8
+    assert plan.history[-1].endswith("step 11")
+    assert plan.history[0].endswith("step 4")
+
+
 def test_r_multiple_measures_against_the_stop_distance() -> None:
     plan = _plan(entry=100.0, stop=96.0)
     assert plan.r_multiple(100.0) == pytest.approx(0.0)

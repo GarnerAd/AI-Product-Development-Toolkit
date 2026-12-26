@@ -15,6 +15,9 @@ T = TypeVar("T")
 class TTLCache(Generic[T]):
     def __init__(self, default_ttl: float = 900.0) -> None:
         self._default_ttl = default_ttl
+        # key -> (expires_at, value). The expiry lives on the entry rather than
+        # on the cache so one cache can hold answers of different lifetimes: a
+        # live series is good for hours, a throttled one for a couple of minutes.
         self._data: dict[str, tuple[float, T]] = {}
         self._lock = threading.Lock()
 
@@ -22,27 +25,27 @@ class TTLCache(Generic[T]):
         lifetime = ttl if ttl is not None else self._default_ttl
         with self._lock:
             hit = self._data.get(key)
-            if hit is not None and time.monotonic() - hit[0] < lifetime:
+            if hit is not None and time.monotonic() < hit[0]:
                 return hit[1]
         # Compute outside the lock so a slow fetch never blocks other reads.
         value = factory()
-        with self._lock:
-            self._data[key] = (time.monotonic(), value)
+        self.set(key, value, ttl=lifetime)
         return value
 
     def get(self, key: str) -> T | None:
         """The cached value if still fresh, else None — without a factory."""
         with self._lock:
             hit = self._data.get(key)
-            if hit is not None and time.monotonic() - hit[0] < self._default_ttl:
+            if hit is not None and time.monotonic() < hit[0]:
                 return hit[1]
         return None
 
-    def set(self, key: str, value: T) -> None:
+    def set(self, key: str, value: T, ttl: float | None = None) -> None:
         """Store a value computed elsewhere — a batched answer can also answer
         each item's own key, so the per-item lookups do not re-fetch."""
+        lifetime = ttl if ttl is not None else self._default_ttl
         with self._lock:
-            self._data[key] = (time.monotonic(), value)
+            self._data[key] = (time.monotonic() + lifetime, value)
 
     def clear(self) -> None:
         with self._lock:

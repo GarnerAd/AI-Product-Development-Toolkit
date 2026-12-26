@@ -9,6 +9,12 @@ Two honesty rules apply here:
     real bars is refused rather than scored,
   * a strategy disabled by the nightly review is skipped with a reason, and an
     accepted walk-forward parameterisation is used instead of the default.
+
+Options are an expression, not a strategy: no rule here trades contracts. A
+gated proposal only grants permission to be *expressed* in a long option (see
+`_instrument`), and only when the deployment has armed them. Basket legs stay
+shares — a multi-name book expressed in contracts would multiply one contract
+selection by every leg.
 """
 from __future__ import annotations
 
@@ -16,7 +22,16 @@ import json
 
 import numpy as np
 
-from ..schemas.agent import AgentRole, AnalystReport, Side, StrategyProposal, WatchCandidate
+from ..config import get_settings
+from ..schemas.agent import (
+    DEFAULT_OPTION_DTE_MAX,
+    DEFAULT_OPTION_DTE_MIN,
+    AgentRole,
+    AnalystReport,
+    Side,
+    StrategyProposal,
+    WatchCandidate,
+)
 from ..services import universe
 from ..services.backtest.gate import BacktestGate
 from ..services.indicators.technical import autocorrelation
@@ -135,6 +150,43 @@ class StrategyAgent(BaseAgent):
         except Exception:  # noqa: BLE001 — state is advisory; defaults still apply
             return True, {}
 
+    @staticmethod
+    def _instrument(symbol: str, holding_days: int) -> str:
+        """How this idea may be expressed: in shares, or in a long option.
+
+        The strategy names the idea and grants the *permission*; it never names
+        a strike or an expiry — the selector does, and the risk gate sizes it.
+        A proposal that opts in and finds no qualifying contract is still
+        tradable in its underlying (DecisionAgent falls back and says why), so
+        this is a preference, not a commitment.
+
+        Three things keep the permission honest:
+
+        * the deployment flag has to be on. With options off no proposal asks
+          for one, so the loop is what it was before options existed;
+        * crypto pairs have no listed chain;
+        * the holding period has to sit inside the selector's expiry window. An
+          idea that resolves faster than the shortest contract it would buy is
+          a share trade — the contract would arrive already burning theta — and
+          one that outlives the longest contract would be closed by the expiry
+          deadline rather than by its own exit rule. The selector is given this
+          same holding period (`target_dte`) and buys the expiry nearest it,
+          preferring a contract that outlives the hold, so the deadline is only
+          binding when nothing at or beyond the target quotes and fits; this
+          check refuses the ideas where it would be certain.
+
+        The right is left unset: DecisionAgent mirrors the thesis direction
+        (a buy idea becomes a call) unless a strategy has a reason to ask for
+        the other side.
+        """
+        if not bool(getattr(get_settings(), "options_enabled", False)):
+            return "equity"
+        if "/" in symbol:
+            return "equity"
+        if not (DEFAULT_OPTION_DTE_MIN <= holding_days <= DEFAULT_OPTION_DTE_MAX):
+            return "equity"
+        return "option"
+
     def propose(self, report: AnalystReport, candidate: WatchCandidate) -> StrategyProposal:
         family = self._family(
             report, universe.returns_series(candidate.symbol).to_numpy(), candidate.symbol
@@ -172,6 +224,10 @@ class StrategyAgent(BaseAgent):
             )
             if result.passed:
                 confidence = round(min(0.9, 0.4 + 0.1 * result.sharpe), 3)
+                holding_days = _HOLDING_DAYS.get(
+                    strategy_id,
+                    30 if "momentum" in strategy_id or "breakout" in strategy_id else 10,
+                )
                 return StrategyProposal(
                     strategy_id=strategy_id,
                     symbol=candidate.symbol,
@@ -180,12 +236,10 @@ class StrategyAgent(BaseAgent):
                     entry_rule=_ENTRY_RULES.get(strategy_id, ""),
                     exit_rule="time stop or 2x ATR trailing",
                     params=params,
-                    expected_holding_days=_HOLDING_DAYS.get(
-                        strategy_id,
-                        30 if "momentum" in strategy_id or "breakout" in strategy_id else 10,
-                    ),
+                    expected_holding_days=holding_days,
                     confidence=confidence,
                     backtest_passed=True,
+                    instrument=self._instrument(candidate.symbol, holding_days),
                     rationale=(
                         f"passed gate: Sharpe {result.sharpe} "
                         f"(deflated {result.deflated_sharpe}, P {result.dsr:.0%}), {family} regime"

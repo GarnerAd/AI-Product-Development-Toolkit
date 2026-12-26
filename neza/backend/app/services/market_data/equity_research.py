@@ -21,6 +21,7 @@ import yfinance as yf
 from ...config import get_settings
 from ..indicators import technical as ind
 from ..universe import CRYPTO_UNIVERSE, SECTOR_ETFS, UNIVERSE
+from . import yahoo_throttle
 from .bars import daily_closes, frame_for, intraday_frame
 from .cache import TTLCache
 from .news_sentiment import score_headlines
@@ -48,15 +49,13 @@ _research_cache = TTLCache[dict](default_ttl=RESEARCH_TTL)
 _filings_cache = TTLCache[dict](default_ttl=RESEARCH_TTL)
 
 # Yahoo's rate limiter punishes bursts of `info` calls for the whole IP, so the
-# fetches are paced, one 429 puts every yfinance call on cooldown, and the last
-# good payload per symbol is kept so a rate-limited fetch answers from it
-# (flagged `stale`) instead of degrading to the quote-only snapshot.
+# fetches are paced, one 429 puts every yfinance call on cooldown (the gate is
+# `yahoo_throttle`, shared with the market-data batches), and the last good
+# payload per symbol is kept so a rate-limited fetch answers from it (flagged
+# `stale`) instead of degrading to the quote-only snapshot.
 _YF_MIN_INTERVAL = 2.0
-_YF_COOLDOWN = 600.0
 _yf_lock = threading.Lock()
 _last_yf_call = 0.0
-_yf_cooldown_until = 0.0
-_last_yf_error: Exception | None = None
 # Symbol -> last successful full payload; never the snapshot fallback.
 _stale: dict[str, dict] = {}
 # Persisted so a restart during a Yahoo rate-limit window still serves the
@@ -149,13 +148,27 @@ def candles(symbol: str, period: str = "1y") -> dict:
     the cached Alpaca daily bars stand in, so the chart does not die on a
     rate-limited day. Those are the same frames the Technicals tab and the
     backtester read, which keeps what you see on the chart and in the numbers
-    agreeing with each other.
+    agreeing with each other. While the shared cool-down is open the bars go
+    in first: the request would only earn another 429.
     """
     sym = _resolve_symbol(symbol)
+    if yahoo_throttle.in_cooldown():
+        # Yahoo already has the IP: the Alpaca daily bars are the same frame the
+        # Technicals tab and the backtester read, so the chart can be drawn
+        # without sending the request that would only earn another 429.
+        bars = _bars_candles(sym, period)
+        if bars:
+            return {"symbol": sym, "candles": bars, "source": "alpaca"}
+        reason = _cooldown_reason()
+        return {"symbol": sym, "candles": [], "error": f"{type(reason).__name__}: {reason}"}
     try:
         t = _ticker(sym)
         df = t.history(period=period, interval="1d", auto_adjust=True, timeout=15)
     except Exception as exc:  # noqa: BLE001
+        # `Ticker.history` re-raises a 429 even with raise_errors off, so the
+        # chart is one of the paths that can put the whole process on cooldown.
+        if _is_rate_limit(exc):
+            _mark_rate_limited(exc)
         bars = _bars_candles(sym, period)
         if bars:
             return {"symbol": sym, "candles": bars, "source": "alpaca"}
@@ -261,16 +274,27 @@ def _yf_pace() -> None:
 
 def _is_rate_limit(exc: Exception) -> bool:
     """Yahoo throttling surfaces as YFRateLimitError or inside the message."""
-    name = type(exc).__name__.lower()
-    text = str(exc).lower()
-    return "rate" in name or "too many requests" in text or "rate limit" in text
+    return yahoo_throttle.is_rate_limit(exc)
 
 
 def _mark_rate_limited(exc: Exception) -> None:
-    """Put every yfinance call on cooldown; Yahoo blocks the whole IP."""
-    global _yf_cooldown_until, _last_yf_error
-    _yf_cooldown_until = time.monotonic() + _YF_COOLDOWN
-    _last_yf_error = exc
+    """Put every yfinance call on cooldown; Yahoo blocks the whole IP.
+
+    The gate is shared with the market-data batches (`yahoo_throttle`), so a
+    rate-limited fundamentals call also stops the overview from re-firing.
+    """
+    yahoo_throttle.mark_rate_limited(exc)
+
+
+def _cooldown_reason() -> Exception:
+    """The error to name while the shared gate is open.
+
+    `last_error` is the original failure — a `YFRateLimitError` from whichever
+    path earned it — so a payload served under the cool-down still says why.
+    """
+    return yahoo_throttle.last_error() or RuntimeError(
+        "yfinance on cooldown after a Yahoo rate limit"
+    )
 
 
 def _stale_payload(sym: str, reason: Exception) -> dict | None:
@@ -317,8 +341,8 @@ def _research(symbol: str) -> dict:
     if not sym:
         return {"symbol": sym, "error": "no symbol"}
 
-    if time.monotonic() < _yf_cooldown_until:
-        reason = _last_yf_error or RuntimeError("yfinance on cooldown after a Yahoo rate limit")
+    if yahoo_throttle.in_cooldown():
+        reason = _cooldown_reason()
         stale = _stale_payload(sym, reason)
         if stale is not None:
             return stale
@@ -662,10 +686,17 @@ def _filings(symbol: str) -> dict:
     sym = (symbol or "").strip().upper()
     if not sym:
         return {"symbol": sym, "filings": [], "error": "no symbol"}
+    if yahoo_throttle.in_cooldown():
+        # Filings ride the same throttled ticker as `info`; a tab switch during
+        # the window must not send the request the gate exists to prevent.
+        reason = _cooldown_reason()
+        return {"symbol": sym, "filings": [], "error": f"{type(reason).__name__}: {reason}"}
     try:
         t = _ticker(sym)
         raw = t.sec_filings or []
     except Exception as exc:  # noqa: BLE001
+        if _is_rate_limit(exc):
+            _mark_rate_limited(exc)
         return {"symbol": sym, "filings": [], "error": f"{type(exc).__name__}: {exc}"}
 
     out = []
