@@ -839,6 +839,17 @@ export interface ExitPlanView {
   news_score: number | null
 }
 
+/**
+ * A symbol the operator closed by hand, and how long the bot stands down from
+ * it. `until` / `closed_at` are epoch seconds.
+ */
+export interface OperatorBlock {
+  symbol: string
+  until: number
+  closed_at: number
+  reason: string
+}
+
 export interface PortfolioManagerOverview {
   key: string
   name: string

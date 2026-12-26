@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../lib/api'
 import { fmtNum, fmtPct, signOf, type Sign } from '../lib/format'
 import { cv } from '../lib/theme'
-import type { AllocationSlice, BacktestResponse, BrokerPositionView, ExitPlanView, PortfolioListItem, PortfolioManagerOverview, PortfolioTransactionView, TaxLotView, LiveAttribution, LiveRisk, TickerChip, TradePnlResult } from '../lib/types'
+import type { AllocationSlice, BacktestResponse, BrokerPositionView, ExitPlanView, OperatorBlock, PortfolioListItem, PortfolioManagerOverview, PortfolioTransactionView, TaxLotView, LiveAttribution, LiveRisk, TickerChip, TradePnlResult } from '../lib/types'
 import EquityChart from '../components/EquityChart'
 import PositionChart from './Port/PositionChart'
 import RealAttribution from './Port/RealAttribution'
@@ -80,6 +80,12 @@ export default function Port({ livePositions, chips }: { livePositions?: BrokerP
   // Exit plans (stop/target per position) for the level overlay on the chart.
   const [plans, setPlans] = useState<ExitPlanView[]>([])
   const [picked, setPicked] = useState<string | null>(null)
+  // Names the operator closed by hand: the bot stands down from each until
+  // `until`, which is the only record that the missing position was on purpose.
+  const [blocks, setBlocks] = useState<OperatorBlock[]>([])
+  const [closing, setClosing] = useState<string | null>(null)
+  const [closeNote, setCloseNote] = useState<string | null>(null)
+  const [closeError, setCloseError] = useState<string | null>(null)
 
   const backtestBook = () => {
     setBt(null)
@@ -110,7 +116,46 @@ export default function Port({ livePositions, chips }: { livePositions?: BrokerP
     // Exit plans move with the PositionManager (stops ratchet), so they poll
     // alongside the book; a failure must not blank the positions table.
     api.exitPlans().then((r) => setPlans(r.plans)).catch(() => {})
+    // Stand-downs expire on their own, so the strip has to re-read as well.
+    api.operatorBlocks().then((r) => setBlocks(r.blocks)).catch(() => {})
   }, [])
+
+  /**
+   * Close a whole position at the market. Two-step because it is a real order
+   * against the live book and there is no undo: the confirm names the symbol,
+   * the quantity and what it is worth first.
+   */
+  const closePosition = (p: { symbol: string; quantity: number; market_value: number }) => {
+    const ok = window.confirm(
+      `Close ${p.symbol}?\n\nMarket sell ${fmtNum(p.quantity, 6)} (~$${fmtNum(p.market_value, 2)}).\n\n` +
+        `The bot will stand down from ${p.symbol} afterwards so it does not buy it straight back.`,
+    )
+    if (!ok) return
+    setClosing(p.symbol)
+    setCloseError(null)
+    setCloseNote(null)
+    api
+      .closePosition(p.symbol)
+      .then((r) => {
+        const f = r.fill
+        const done = f
+          ? `${f.symbol}: ${f.side} ${fmtNum(f.quantity, 6)} @ ${fmtNum(f.fill_price, 2)} — ${f.status}`
+          : 'close sent'
+        setCloseNote(r.warnings.length ? `${done} · ${r.warnings.join('; ')}` : done)
+        // The chart was pinned to the position that no longer exists.
+        if (picked === p.symbol) setPicked(null)
+        load(key)
+      })
+      .catch((e) => setCloseError(String(e)))
+      .finally(() => setClosing(null))
+  }
+
+  const releaseBlock = (symbol: string) => {
+    api
+      .releaseBlock(symbol)
+      .then(() => load(key))
+      .catch((e) => setCloseError(String(e)))
+  }
 
   useEffect(() => { loadList() }, [])
   useEffect(() => { setError(null); setData(null); setPnl(null); load(key) }, [key, load])
@@ -152,7 +197,19 @@ export default function Port({ livePositions, chips }: { livePositions?: BrokerP
   const feeds = data?.status
   const breaches = data?.limits ?? []
   const manual = key !== '@broker'
+  // What the dropdown calls the broker book right now — "Alpaca Paper" or
+  // "Alpaca Live" — so an empty Positions tab can say which account is empty.
+  const bookName = list.find((p) => p.key === '@broker')?.name ?? 'the broker'
   const positions = data?.positions ?? []
+  // Why the Positions tab is empty, in the account's own words: an unfunded
+  // live account and a dead broker are not the same thing.
+  const emptyNote = manual
+    ? `${key} holds no positions.`
+    : data?.error
+      ? `Broker unavailable — ${data.error}`
+      : data?.empty && data.note
+        ? `${data.note.replace(/\.$/, '')} — there is nothing to close.`
+        : `No open positions at ${bookName} — there is nothing to close.`
   const unpriced = positions.filter((p) => !(p.last_price > 0)).length
   // Broker positions drop the slash for crypto ("DOGEUSD") while the plan
   // keeps the pair; compare on the bare form.
@@ -253,6 +310,38 @@ export default function Port({ livePositions, chips }: { livePositions?: BrokerP
           <button onClick={() => { setError(null); load(key); loadLedger() }} className="border border-edge px-2 text-dim hover:text-fg" title="Refetch the book, P&L, levels and ledger">refresh</button>
         </div>
       </div>
+
+      {/* Closed by hand: the bot is standing down from these until the time shown.
+          Without this strip a name the bot stops buying looks like a broken loop. */}
+      {blocks.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-edge px-3 py-1 font-mono text-[10px] text-warn">
+          <span>CLOSED BY YOU · bot stands down from</span>
+          {blocks.map((b) => (
+            <span key={b.symbol} className="flex items-center gap-1 border border-edge px-1.5">
+              <span className="text-fg">{b.symbol}</span>
+              <span>until {new Date(b.until * 1000).toTimeString().slice(0, 5)}</span>
+              <button
+                onClick={() => releaseBlock(b.symbol)}
+                className="text-dim hover:text-fg"
+                title={`Let the bot trade ${b.symbol} again now`}
+              >
+                RELEASE
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {closeError && (
+        <div className="border-b border-neg bg-neg/10 px-3 py-1 font-mono text-[10px] text-neg">
+          Close failed: {closeError}
+        </div>
+      )}
+      {closeNote && (
+        <div className="flex items-center gap-2 border-b border-edge px-3 py-1 font-mono text-[10px] text-pos">
+          <span>{closeNote}</span>
+          <button onClick={() => setCloseNote(null)} className="ml-auto text-dim hover:text-fg" title="Dismiss">×</button>
+        </div>
+      )}
 
       {/* Status + limits */}
       {feeds && (
@@ -396,7 +485,7 @@ export default function Port({ livePositions, chips }: { livePositions?: BrokerP
           </div>
         )}
 
-        {tab === 'Positions' && data && !data.empty && (
+        {tab === 'Positions' && data && (
           <div className="flex flex-col gap-3">
             <div className="panel overflow-auto">
               <table className="w-full font-mono text-xs">
@@ -405,16 +494,23 @@ export default function Port({ livePositions, chips }: { livePositions?: BrokerP
                   <th className="px-3 py-2 text-right">Avg</th><th className="px-3 py-2 text-right">Last</th>
                   <th className="px-3 py-2 text-right">Value</th><th className="px-3 py-2 text-right">Weight</th>
                   <th className="px-3 py-2 text-right">P&L</th><th className="px-3 py-2 text-left">Sector</th>
+                  <th className="px-3 py-2 text-right">Close</th>
                 </tr></thead>
                 <tbody>
-                  {data.positions.map((p) => (
+                  {positions.map((p) => {
+                    // A stand-down on a symbol still held means the close is
+                    // working at the venue but has not filled: it was sent while
+                    // the market was shut, so it rests until the open. Pressing
+                    // again would be refused — the working order holds the shares.
+                    const working = blocks.some((b) => b.symbol === p.symbol)
+                    return (
                     <tr
                       key={p.symbol}
                       onClick={() => setPicked(p.symbol === picked ? null : p.symbol)}
                       title="Click to see the stop-loss and take-profit levels on the chart"
                       className={`cursor-pointer border-b border-edge hover:bg-panel2 ${picked === p.symbol ? 'bg-panel2 text-live' : 'text-fg'}`}
                     >
-                      <td className="px-3 py-1.5">{p.symbol}</td>
+                      <td className="px-3 py-1.5 text-fg">{p.symbol}</td>
                       <td className="px-3 py-1.5 text-right">{p.quantity}</td>
                       <td className="px-3 py-1.5 text-right">{fmtNum(p.avg_price, 2)}</td>
                       <td className="px-3 py-1.5 text-right">{fmtNum(p.last_price, 2)}</td>
@@ -422,17 +518,47 @@ export default function Port({ livePositions, chips }: { livePositions?: BrokerP
                       <td className="px-3 py-1.5 text-right">{fmtPct(p.weight)}</td>
                       <td className={`px-3 py-1.5 text-right ${COLOR[signOf(p.unrealized)]}`}>{fmtNum(p.unrealized, 2)}</td>
                       <td className="px-3 py-1.5 text-dim">{p.sector} · {p.asset_class}</td>
+                      <td className="px-3 py-1.5 text-right">
+                        <button
+                          type="button"
+                          // A ledger is bookkeeping, not exposure: there is no
+                          // order to send, so the button stays visible but dead
+                          // rather than vanishing and looking like a feature
+                          // that only exists for some accounts.
+                          disabled={manual || closing !== null || working}
+                          // The row click opens the chart; closing must not do both.
+                          onClick={(e) => { e.stopPropagation(); closePosition(p) }}
+                          title={
+                            manual
+                              ? `${key} is a manual ledger — there is no position at the broker to close. Switch to ${bookName} to close a real one.`
+                              : working
+                                ? `Your close for ${p.symbol} is working at the broker — it fills when the market opens, and the bot is already standing down from it`
+                                : `Market sell the whole ${p.symbol} position; the bot then stands down from it`
+                          }
+                          className="border border-neg px-2 py-0 text-[10px] text-neg hover:bg-neg/10 disabled:opacity-40"
+                        >
+                          {working ? 'PENDING' : closing === p.symbol ? 'CLOSING …' : 'CLOSE'}
+                        </button>
+                      </td>
                     </tr>
-                  ))}
+                    )
+                  })}
+                  {positions.length === 0 && (
+                    <tr>
+                      <td colSpan={9} className="px-3 py-2 text-dim">{emptyNote}</td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
-            {picked ? (
-              <PositionChart symbol={picked} plan={pickedPlan} lastPrice={livePrice} />
-            ) : (
-              <div className="font-mono text-[11px] text-dim">
-                Click a position to see its stop-loss and take-profit levels on the chart.
-              </div>
+            {positions.length > 0 && (
+              picked ? (
+                <PositionChart symbol={picked} plan={pickedPlan} lastPrice={livePrice} />
+              ) : (
+                <div className="font-mono text-[11px] text-dim">
+                  Click a position to see its stop-loss and take-profit levels on the chart.
+                </div>
+              )
             )}
           </div>
         )}

@@ -14,6 +14,7 @@ import type {
   NodeLibraryItem,
   NodeStreamEvent,
   OrderTicket,
+  OperatorBlock,
   OptimizationResponse,
   OptionsChainResponse,
   PlaceOrderOutcome,
@@ -196,6 +197,21 @@ export const api = {
     del<{ cancelled: boolean; order_id: string }>(
       `/api/broker/orders/${encodeURIComponent(orderId)}`,
     ),
+  /**
+   * Sell (or buy back) the whole position at the market — the operator
+   * overruling the bot. The backend stands down from the symbol afterwards so
+   * the next cycle does not buy it straight back.
+   */
+  closePosition: (symbol: string) =>
+    post<PlaceOrderOutcome>('/api/broker/positions/close', { symbol }),
+  /** Symbols closed by hand that the bot is currently standing down from. */
+  operatorBlocks: () => get<{ blocks: OperatorBlock[] }>('/api/broker/blocks'),
+  /** Let the bot trade the symbol again before its stand-down expires. */
+  releaseBlock: (symbol: string) =>
+    del<{ released: boolean; symbol: string }>(
+      `/api/broker/blocks/${encodeURIComponent(symbol)}`,
+    ),
+
   dashboard: () => get<AgentDashboard>('/api/agents/dashboard'),
   killSwitch: () => post<{ active: boolean; cancelled_orders: number; flattened_positions: number }>('/api/agents/kill-switch'),
   killSwitchReset: () => post<{ active: boolean }>('/api/agents/kill-switch/reset'),
