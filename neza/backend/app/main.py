@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .api.auth import ApiTokenMiddleware
-from .api.routes import agents, backtest, broker, markets, nodes, portfolio, system
+from .api.routes import agents, backtest, broker, economy, markets, nodes, portfolio, system
 from .api.ws import router as ws_router
 from .config import get_settings
 
@@ -201,6 +201,7 @@ def create_app() -> FastAPI:
 
     app.include_router(system.router, prefix="/api/system", tags=["system"])
     app.include_router(markets.router, prefix="/api/markets", tags=["markets"])
+    app.include_router(economy.router, prefix="/api/economy", tags=["economy"])
     app.include_router(backtest.router, prefix="/api/backtest", tags=["backtest"])
     app.include_router(portfolio.router, prefix="/api/portfolio", tags=["portfolio"])
     app.include_router(broker.router, prefix="/api/broker", tags=["broker"])

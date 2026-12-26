@@ -37,6 +37,8 @@ import type {
   ResearchRelationships,
   ResearchTechnicals,
   Candle,
+  EconomyIndicators,
+  EconomyTrade,
   StrategyInfo,
   StrategyStatus,
   StrategyTrial,
@@ -144,6 +146,11 @@ export const api = {
   sovereignDetail: (country: string) =>
     get<SovereignDetail>(`/api/markets/sovereigns/${encodeURIComponent(country)}`),
   macro: () => get<{ series: MacroSeries[]; fred_available: boolean }>('/api/markets/macro'),
+  /** Global Economy: IMF WEO indicators for every country and year at once. */
+  economyIndicators: () => get<EconomyIndicators>('/api/economy/indicators'),
+  /** UN Comtrade goods exports; `year` omitted → latest year that has rows. */
+  economyTrade: (year?: number) =>
+    get<EconomyTrade>(`/api/economy/trade${year == null ? '' : `?year=${year}`}`),
 
   strategies: () => get<{ strategies: StrategyInfo[] }>('/api/backtest/strategies'),
   strategyStatus: () => get<{ strategies: StrategyStatus[] }>('/api/backtest/strategies/status'),

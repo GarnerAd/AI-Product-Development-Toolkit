@@ -969,3 +969,36 @@ export interface OptionsChainResponse {
   underlying: string
   chain: Record<string, { call: OptionContractView[]; put: OptionContractView[] }>
 }
+
+/** One IMF World Economic Outlook indicator: unit + {iso3: {year: value}}. */
+export interface EconomyIndicator {
+  unit: string
+  values: Record<string, Record<string, number>>
+}
+
+/** The Global Economy screen's universe + every WEO indicator in one payload. */
+export interface EconomyIndicators {
+  /** "imf-weo", or "cached" when the last snapshot is being replayed. */
+  source: string
+  as_of: string
+  /** Last completed calendar year — WEO projections after it are not served. */
+  latest_year: number
+  countries: { iso3: string; name: string; region: string }[]
+  indicators: Record<string, EconomyIndicator>
+}
+
+/** One bilateral goods export flow, in US dollars. */
+export interface EconomyTradeFlow {
+  reporter: string
+  partner: string
+  value: number
+}
+
+/** UN Comtrade goods exports between the screen's countries for one year. */
+export interface EconomyTrade {
+  /** "un-comtrade", or "cached" when the last snapshot is being replayed. */
+  source: string
+  as_of: string
+  year: number
+  flows: EconomyTradeFlow[]
+}

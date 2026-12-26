@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { api } from '../lib/api'
 import { fmtNum } from '../lib/format'
 import { cv } from '../lib/theme'
+import type { EconomyIndicators, EconomyTrade } from '../lib/types'
 
 /** Region hues per spec: Asia blue, Europe amber, N. America teal, Africa
  *  orange, S. America magenta, Oceania purple. */
@@ -15,13 +17,15 @@ const REGION = {
 
 type Region = keyof typeof REGION
 
+/** Indicator ids as the backend names them. The unit arrives with the data, so
+ *  it is not repeated here where it could drift from the payload. */
 const INDICATORS = [
-  { id: 'gdp', label: 'GDP (current US$)', unit: 'US$', log: true },
-  { id: 'gdp_per_capita', label: 'GDP per capita (current US$)', unit: 'US$', log: true },
-  { id: 'inflation', label: 'Inflation, consumer prices (annual %)', unit: '%', log: false },
-  { id: 'unemployment', label: 'Unemployment (% of labor force)', unit: '%', log: false },
-  { id: 'debt_gdp', label: 'General government gross debt (% of GDP)', unit: '%', log: false },
-  { id: 'current_account', label: 'Current account balance (% of GDP)', unit: '%', log: false },
+  { id: 'gdp', label: 'GDP (current US$)' },
+  { id: 'gdp_per_capita', label: 'GDP per capita (current US$)' },
+  { id: 'inflation', label: 'Inflation, consumer prices (annual %)' },
+  { id: 'unemployment', label: 'Unemployment (% of labor force)' },
+  { id: 'debt_gdp', label: 'General government gross debt (% of GDP)' },
+  { id: 'current_account', label: 'Current account balance (% of GDP)' },
 ] as const
 
 type IndicatorId = (typeof INDICATORS)[number]['id']
@@ -37,54 +41,21 @@ interface CountryDatum {
   value: number | null
 }
 
-/** Deterministic mock series for a handful of countries (no live provider is wired). */
-const COUNTRY_NAMES: Record<string, { name: string; region: Region }> = {
-  USA: { name: 'United States', region: 'North America' },
-  CHN: { name: 'China', region: 'Asia' },
-  JPN: { name: 'Japan', region: 'Asia' },
-  DEU: { name: 'Germany', region: 'Europe' },
-  GBR: { name: 'United Kingdom', region: 'Europe' },
-  FRA: { name: 'France', region: 'Europe' },
-  IND: { name: 'India', region: 'Asia' },
-  BRA: { name: 'Brazil', region: 'South America' },
-  MEX: { name: 'Mexico', region: 'North America' },
-  CAN: { name: 'Canada', region: 'North America' },
-  AUS: { name: 'Australia', region: 'Oceania' },
-  RUS: { name: 'Russia', region: 'Europe' },
-  ZAF: { name: 'South Africa', region: 'Africa' },
-  NGA: { name: 'Nigeria', region: 'Africa' },
-  EGY: { name: 'Egypt', region: 'Africa' },
-  ARG: { name: 'Argentina', region: 'South America' },
-  TUR: { name: 'Türkiye', region: 'Europe' },
-  KOR: { name: 'South Korea', region: 'Asia' },
-  IDN: { name: 'Indonesia', region: 'Asia' },
-  SAU: { name: 'Saudi Arabia', region: 'Asia' },
+/** Compact US$ — GDP totals and trade flows are 12-digit numbers. */
+function fmtUsd(n: number): string {
+  const abs = Math.abs(n)
+  if (abs >= 1e12) return `$${(n / 1e12).toFixed(2)}T`
+  if (abs >= 1e9) return `$${(n / 1e9).toFixed(1)}B`
+  if (abs >= 1e6) return `$${(n / 1e6).toFixed(1)}M`
+  return `$${Math.round(n).toLocaleString('en-US')}`
 }
 
-const ISO3S = Object.keys(COUNTRY_NAMES)
-
-/** Seeded-ish pseudo values so the animation is stable across renders. */
-function mockValue(iso3: string, indicator: IndicatorId, year: number): number | null {
-  const idx = ISO3S.indexOf(iso3)
-  const base = (idx * 37 + 11) % 97
-  const drift = Math.sin((year - 1995) / 8 + idx) * 12
-  switch (indicator) {
-    case 'gdp':
-      return Math.round((2000 + base * 850) * (1 + (year - 1995) * 0.045) + drift * 40) * 1e8
-    case 'gdp_per_capita':
-      return Math.round(950 + base * 340 + (year - 1995) * 26 + drift * 5)
-    case 'inflation':
-      return +(2 + Math.abs(drift) * 0.35 + Math.sin(idx) * 1.4).toFixed(1)
-    case 'unemployment':
-      return +(4 + Math.abs(Math.cos(idx)) * 6 + Math.sin((year - 1995) / 5 + idx) * 1.8).toFixed(1)
-    case 'debt_gdp':
-      return +(40 + base * 0.9 + Math.sin(idx) * 22 + (year - 1995) * 0.2).toFixed(1)
-    case 'current_account':
-      return +(Math.sin(idx * 2.1) * 6 + Math.sin((year - 1995) / 3 + idx) * 2).toFixed(1)
-    default:
-      return null
-  }
+/** A value in the indicator's own unit: big US$ compact, percentages bare. */
+function fmtValue(value: number, unit: string): string {
+  if (unit === 'US$' && Math.abs(value) >= 1e6) return fmtUsd(value)
+  return unit === '%' ? `${fmtNum(value, 1)}%` : `${fmtNum(value, 1)} ${unit}`
 }
+
 
 /** Approximate country centroids for an equirectangular projection. */
 const LATLON: Record<string, { lon: number; lat: number }> = {
@@ -104,22 +75,29 @@ function project(lon: number, lat: number): { x: number; y: number } {
   return { x: ((lon + 180) / 360) * MAP_W, y: ((90 - lat) / 180) * MAP_H }
 }
 
-function logTier(v: number, min: number, max: number): number {
-  // brightness on a log scale, 0..1
+/** Brightness across [min, max], 0..1: log-scaled while every value is positive
+ *  (GDP spans six orders of magnitude), linear otherwise — a log of the
+ *  negative current-account balances real data contains is NaN on the attribute. */
+function valueTier(v: number, min: number, max: number): number {
   if (max <= min) return 0.5
-  const span = Math.log(max) - Math.log(min)
-  return Math.max(0, Math.min(1, (Math.log(v) - Math.log(min)) / span))
+  const t =
+    min > 0
+      ? (Math.log(v) - Math.log(min)) / (Math.log(max) - Math.log(min))
+      : (v - min) / (max - min)
+  return Math.max(0, Math.min(1, t))
 }
 
 function WorldMap({
   data,
   indicator,
+  unit,
   year,
   selected,
   onSelect,
 }: {
   data: CountryDatum[]
   indicator: IndicatorId
+  unit: string
   year: number
   selected: string | null
   onSelect: (iso3: string) => void
@@ -128,6 +106,9 @@ function WorldMap({
   const vals = data.filter((d) => d.value != null).map((d) => d.value as number)
   const min = vals.length ? Math.min(...vals) : 0
   const max = vals.length ? Math.max(...vals) : 0
+  // Bubble area follows magnitude: a current-account deficit is as large a
+  // movement as a surplus of the same size.
+  const span = Math.max(Math.abs(min), Math.abs(max)) || 1
 
   return (
     <div className="space-y-3">
@@ -161,14 +142,14 @@ function WorldMap({
             if (!pos) return null
             const { x, y } = project(pos.lon, pos.lat)
             const v = d.value
-            const r = v == null ? 5 : 6 + Math.sqrt(v / (max || 1)) * 16
-            const opacity = v == null ? 0.18 : 0.35 + logTier(v, min, max) * 0.6
+            const r = v == null ? 5 : 6 + Math.sqrt(Math.abs(v) / span) * 16
+            const opacity = v == null ? 0.18 : 0.35 + valueTier(v, min, max) * 0.6
             const hue = REGION[d.region].hue
             const ring = selected === d.iso3 ? cv('fg') : cv('panel')
             return (
               <g key={d.iso3} onClick={() => onSelect(d.iso3)} className="cursor-pointer">
                 <circle cx={x} cy={y} r={r} fill={hue} opacity={opacity} stroke={ring} strokeWidth={selected === d.iso3 ? 1.5 : 0.5} />
-                <title>{`${d.name} · ${v == null ? 'no data' : `${fmtNum(v, 1)} ${meta.unit}`}`}</title>
+                <title>{`${d.name} · ${v == null ? 'no data' : fmtValue(v, unit)}`}</title>
                 <text x={x} y={y - r - 2} textAnchor="middle" fill={cv('dim')} fontSize="7" fontFamily="monospace">
                   {d.iso3}
                 </text>
@@ -198,21 +179,16 @@ function WorldMap({
   )
 }
 
-function loadSeries(indicator: IndicatorId, year: number): CountryDatum[] {
-  return ISO3S.map((iso3) => ({
-    iso3,
-    name: COUNTRY_NAMES[iso3].name,
-    region: COUNTRY_NAMES[iso3].region,
-    value: mockValue(iso3, indicator, year),
-  }))
-}
-
 /** Slice-and-dice treemap: horizontal bands split into vertical columns,
  *  each block sized by value and hue-coded by region. */
-function TreemapView({ data, indicator }: { data: CountryDatum[]; indicator: IndicatorId }) {
+function TreemapView({ data, indicator, unit }: { data: CountryDatum[]; indicator: IndicatorId; unit: string }) {
   const meta = INDICATORS.find((i) => i.id === indicator)!
-  const ranked = [...data].filter((d) => d.value != null).sort((a, b) => (b.value as number) - (a.value as number))
-  if (ranked.length === 0) return <div className="panel p-4 text-dim">No data</div>
+  // A treemap is a share-of-total chart, so only positive values have a share:
+  // the signed indicators (current account) keep their negative side on the map.
+  const ranked = [...data]
+    .filter((d) => d.value != null && d.value > 0)
+    .sort((a, b) => (b.value as number) - (a.value as number))
+  if (ranked.length === 0) return <div className="panel p-4 font-mono text-xs text-dim">No positive values to size a treemap</div>
 
   // split into 3 bands by index roughly (slice-and-dice first pass)
   const thirds = Math.ceil(ranked.length / 3)
@@ -235,10 +211,10 @@ function TreemapView({ data, indicator }: { data: CountryDatum[]; indicator: Ind
                   key={d.iso3}
                   className="flex min-w-0 flex-col items-start justify-end overflow-hidden rounded-sm p-1.5"
                   style={{ width: `${w}%`, background: REGION[d.region].hue, opacity: 0.55 }}
-                  title={`${d.name} · ${fmtNum(d.value as number, 1)} ${meta.unit}`}
+                  title={`${d.name} · ${fmtValue(d.value as number, unit)}`}
                 >
                   <span className="truncate font-mono text-[9px] text-fg">{d.name}</span>
-                  <span className="font-mono text-[10px] text-fg">{fmtNum(d.value as number, 1)}</span>
+                  <span className="font-mono text-[10px] text-fg">{fmtValue(d.value as number, unit)}</span>
                 </div>
               )
             })}
@@ -250,23 +226,83 @@ function TreemapView({ data, indicator }: { data: CountryDatum[]; indicator: Ind
   )
 }
 
-/** Radial chord diagram of synthetic trade flows (UN Comtrade / WITS plugs in later). */
-function ChordView({ data }: { data: CountryDatum[] }) {
-  const n = Math.min(data.length, 12)
-  const items = data.slice(0, n)
+/** Radial chord diagram of real goods exports (UN Comtrade, reporter → partner).
+ *  One chord per country pair, taken from the larger of the two directions, so
+ *  the ring reads as who ships the most to whom. */
+function ChordView({
+  trade,
+  error,
+  onRetry,
+  regionOf,
+  nameOf,
+  country,
+}: {
+  trade: EconomyTrade | null
+  error: string | null
+  onRetry: () => void
+  regionOf: (iso3: string) => Region
+  nameOf: (iso3: string) => string
+  country: string
+}) {
+  const flows = useMemo(() => {
+    const rows = trade?.flows ?? []
+    return country === 'All' ? rows : rows.filter((f) => f.reporter === country || f.partner === country)
+  }, [trade, country])
+
+  // Flows arrive sorted by value, so the first sight of a country is its biggest
+  // trade; twelve labels is as many as the ring carries legibly.
+  const nodes = useMemo(() => {
+    const seen: string[] = []
+    for (const f of flows) {
+      for (const iso3 of [f.reporter, f.partner]) if (!seen.includes(iso3)) seen.push(iso3)
+    }
+    return seen.slice(0, 12)
+  }, [flows])
+
+  const chords = useMemo(() => {
+    const index = new Map(nodes.map((iso3, i) => [iso3, i]))
+    const pairs = new Map<string, { i: number; j: number; from: string; to: string; value: number }>()
+    for (const f of flows) {
+      const a = index.get(f.reporter)
+      const b = index.get(f.partner)
+      if (a == null || b == null || a === b) continue
+      const i = Math.min(a, b)
+      const j = Math.max(a, b)
+      const hit = pairs.get(`${i}-${j}`)
+      if (!hit || f.value > hit.value) {
+        pairs.set(`${i}-${j}`, { i, j, from: f.reporter, to: f.partner, value: f.value })
+      }
+    }
+    return [...pairs.values()].sort((x, y) => y.value - x.value)
+  }, [flows, nodes])
+
+  if (error) {
+    return (
+      <div className="panel flex flex-wrap items-center justify-between gap-3 p-4 font-mono text-xs text-neg">
+        <span>UN Comtrade unavailable: {error}</span>
+        <button onClick={onRetry} className="border border-edge px-2 py-0.5 text-dim hover:text-fg">
+          Retry
+        </button>
+      </div>
+    )
+  }
+  if (!trade) {
+    return <div className="panel p-4 font-mono text-xs text-dim">Loading goods trade from UN Comtrade…</div>
+  }
+  if (chords.length === 0) {
+    return (
+      <div className="panel p-4 font-mono text-xs text-dim">
+        UN Comtrade reports no bilateral goods exports for {trade.year}
+        {country === 'All' ? ' between these countries' : ` involving ${nameOf(country)}`}.
+      </div>
+    )
+  }
+
+  const maxValue = chords[0].value
   const cx = 200, cy = 200, r = 150
   const pt = (i: number) => {
-    const a = (Math.PI * 2 * i) / n - Math.PI / 2
+    const a = (Math.PI * 2 * i) / nodes.length - Math.PI / 2
     return { x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r }
-  }
-  const flow = (i: number, j: number) => Math.abs(Math.sin(i * 1.7 + j * 0.9)) * 60 + 4
-
-  // Precompute chords as a flat list (i < j).
-  const chords: { i: number; j: number; op: number; width: number }[] = []
-  for (let i = 0; i < n; i++) {
-    for (let j = i + 1; j < n; j++) {
-      chords.push({ i, j, op: Math.max(0.05, flow(i, j) / 70), width: 1 + flow(i, j) / 30 })
-    }
   }
 
   return (
@@ -275,70 +311,122 @@ function ChordView({ data }: { data: CountryDatum[] }) {
         {chords.map((c) => {
           const a = pt(c.i), b = pt(c.j)
           const mx = cx + (a.x + b.x - 2 * cx) / 4, my = cy + (a.y + b.y - 2 * cy) / 4
+          const share = c.value / maxValue
           return (
             <path
               key={`${c.i}-${c.j}`}
               d={`M ${a.x} ${a.y} Q ${mx} ${my} ${b.x} ${b.y}`}
               fill="none"
-              stroke={cv('accent', String(c.op))}
-              strokeWidth={c.width}
-            />
+              stroke={cv('accent', (0.12 + share * 0.7).toFixed(2))}
+              strokeWidth={1 + Math.sqrt(share) * 8}
+            >
+              <title>{`${c.from} → ${c.to} · ${fmtUsd(c.value)} of goods exported (${trade.year})`}</title>
+            </path>
           )
         })}
-        {items.map((d, i) => {
+        {nodes.map((iso3, i) => {
           const p = pt(i)
           return (
-            <g key={d.iso3}>
-              <circle cx={p.x} cy={p.y} r={11} fill={REGION[d.region].hue} stroke={cv('panel')} strokeWidth="1" />
-              <text x={p.x} y={p.y + 3} textAnchor="middle" fill={cv('fg')} fontSize="7" fontFamily="monospace">{d.iso3}</text>
+            <g key={iso3}>
+              <circle cx={p.x} cy={p.y} r={11} fill={REGION[regionOf(iso3)].hue} stroke={cv('panel')} strokeWidth="1" />
+              <text x={p.x} y={p.y + 3} textAnchor="middle" fill={cv('fg')} fontSize="7" fontFamily="monospace">{iso3}</text>
             </g>
           )
         })}
       </svg>
-      <div className="text-center font-mono text-[10px] text-dim">Trade flows (synthetic — UN Comtrade / WITS plugs in later)</div>
+      <div className="text-center font-mono text-[10px] text-dim">
+        Goods exports · {trade.year} · UN Comtrade
+        {trade.source === 'cached' ? ` (cached ${trade.as_of.slice(0, 10)})` : ''} · thicker chord = larger flow
+      </div>
     </div>
   )
 }
 export default function GlobalEconomy() {
   const [view, setView] = useState<View>('World map')
   const [indicator, setIndicator] = useState<IndicatorId>('gdp')
-  const [year, setYear] = useState(2024)
+  const [year, setYear] = useState<number | null>(null)
   const [orderBy, setOrderBy] = useState<'value' | 'name'>('value')
   const [country, setCountry] = useState<string>('All')
-  const [series, setSeries] = useState<CountryDatum[]>(() => loadSeries('gdp', 2024))
-  const [loading, setLoading] = useState(false)
+  const [payload, setPayload] = useState<EconomyIndicators | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [trade, setTrade] = useState<EconomyTrade | null>(null)
+  const [tradeError, setTradeError] = useState<string | null>(null)
   const [playing, setPlaying] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
   const tweenRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const MIN_YEAR = 1995
-  const LATEST = 2024
 
+  // One request carries six IMF WEO indicators × 20 countries × every year, so
+  // the year slider, the indicator picker and the play animation are all
+  // client-side after this — the old per-change refetch was only ever pretend.
   useEffect(() => {
-    setLoading(true)
-    // Simulate an IMF/WB fetch; real provider swaps in here with caching.
-    const id = setTimeout(() => {
-      setSeries(loadSeries(indicator, year))
-      setLoading(false)
-    }, 240)
-    return () => clearTimeout(id)
-  }, [indicator, year])
+    let alive = true
+    api
+      .economyIndicators()
+      .then((doc) => {
+        if (!alive) return
+        setPayload(doc)
+        setYear((y) => y ?? doc.latest_year)
+      })
+      .catch((e) => {
+        if (alive) setError(String(e))
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
 
-  // Play button animates 1995 → LATEST, wrapping around.
+  // Comtrade flows are drawn only by the chord view, so that is when they are
+  // asked for — and only once per visit.
+  useEffect(() => {
+    if (view !== 'Chord' || trade || tradeError) return
+    let alive = true
+    api
+      .economyTrade()
+      .then((doc) => {
+        if (alive) setTrade(doc)
+      })
+      .catch((e) => {
+        if (alive) setTradeError(String(e))
+      })
+    return () => {
+      alive = false
+    }
+  }, [view, trade, tradeError])
+
+  const LATEST = payload?.latest_year ?? 2024
+
+  // Play button animates MIN_YEAR → LATEST, wrapping around.
   useEffect(() => {
     if (!playing) {
       if (tweenRef.current) clearInterval(tweenRef.current)
       return
     }
     tweenRef.current = setInterval(() => {
-      setYear((y) => (y >= LATEST ? MIN_YEAR : y + 1))
+      setYear((y) => (y == null || y >= LATEST ? MIN_YEAR : y + 1))
     }, 200)
     return () => {
       if (tweenRef.current) clearInterval(tweenRef.current)
     }
-  }, [playing])
+  }, [playing, LATEST])
 
   useEffect(() => () => { if (tweenRef.current) clearInterval(tweenRef.current) }, [])
+
+  const unit = payload?.indicators[indicator]?.unit ?? ''
+  const countries = payload?.countries ?? []
+
+  /** A null value is a country-year the WEO does not report — greyed, not zero. */
+  const series = useMemo<CountryDatum[]>(() => {
+    if (!payload || year == null) return []
+    const rows = payload.indicators[indicator]?.values ?? {}
+    return payload.countries.map((c) => ({
+      iso3: c.iso3,
+      name: c.name,
+      region: c.region in REGION ? (c.region as Region) : 'Asia',
+      value: rows[c.iso3]?.[String(year)] ?? null,
+    }))
+  }, [payload, indicator, year])
 
   const shown = useMemo(() => {
     let s = country === 'All' ? series : series.filter((d) => d.iso3 === country)
@@ -351,6 +439,27 @@ export default function GlobalEconomy() {
   }, [series, country, orderBy])
 
   const selectedDatum = series.find((d) => d.iso3 === selected) ?? null
+  const regionOf = (iso3: string): Region =>
+    series.find((d) => d.iso3 === iso3)?.region ?? 'Asia'
+  const nameOf = (iso3: string): string => series.find((d) => d.iso3 === iso3)?.name ?? iso3
+
+  if (error) {
+    return (
+      <div className="flex h-full items-center justify-center p-6">
+        <div className="panel max-w-lg p-4 font-mono text-xs text-neg">
+          No data: the IMF World Economic Outlook feed is unreachable and there is no snapshot to
+          fall back on. {error}
+        </div>
+      </div>
+    )
+  }
+  if (!payload || year == null) {
+    return (
+      <div className="flex h-full items-center justify-center p-6 font-mono text-xs text-dim">
+        Loading IMF World Economic Outlook series…
+      </div>
+    )
+  }
 
   return (
     <div className="flex h-full flex-col">
@@ -364,7 +473,7 @@ export default function GlobalEconomy() {
             className="border border-edge bg-panel2 px-2 py-1 text-xs text-fg"
           >
             <option value="All">All countries</option>
-            {ISO3S.map((iso3) => <option key={iso3} value={iso3}>{COUNTRY_NAMES[iso3].name}</option>)}
+            {countries.map((c) => <option key={c.iso3} value={c.iso3}>{c.name}</option>)}
           </select>
         </label>
 
@@ -382,7 +491,7 @@ export default function GlobalEconomy() {
           <button
             onClick={() => setPlaying((p) => !p)}
             className={`border px-2 py-0.5 font-mono text-[10px] ${playing ? 'border-live text-live' : 'border-edge text-dim hover:text-fg'}`}
-            title="Play animation 1995 → 2024"
+            title={`Play animation ${MIN_YEAR} → ${LATEST}`}
           >
             {playing ? '⏸' : '▶'}
           </button>
@@ -411,13 +520,8 @@ export default function GlobalEconomy() {
           </select>
         </label>
 
-        <button
-          onClick={() => setSeries(loadSeries(indicator, year))}
-          disabled={loading}
-          className="border border-live px-3 py-1 font-mono text-[10px] text-live disabled:opacity-40"
-        >
-          {loading ? 'Loading…' : 'Load'}
-        </button>
+        {/* Every indicator and year arrived with the first request, so there is
+            nothing left to "Load". */}
 
         {/* View toggle */}
         <div className="ml-auto flex items-center gap-0.5 border border-edge p-0.5">
@@ -439,13 +543,23 @@ export default function GlobalEconomy() {
             <WorldMap
               data={shown}
               indicator={indicator}
+              unit={unit}
               year={year}
               selected={selected}
               onSelect={(iso3) => setSelected(iso3 === selected ? null : iso3)}
             />
           )}
-          {view === 'Treemap' && <TreemapView data={shown} indicator={indicator} />}
-          {view === 'Chord' && <ChordView data={shown} />}
+          {view === 'Treemap' && <TreemapView data={shown} indicator={indicator} unit={unit} />}
+          {view === 'Chord' && (
+            <ChordView
+              trade={trade}
+              error={tradeError}
+              onRetry={() => setTradeError(null)}
+              regionOf={regionOf}
+              nameOf={nameOf}
+              country={country}
+            />
+          )}
         </div>
 
         {/* Country detail panel */}
@@ -466,8 +580,7 @@ export default function GlobalEconomy() {
                   {INDICATORS.find((i) => i.id === indicator)!.label}
                 </div>
                 <div className="num text-2xl text-fg">
-                  {selectedDatum.value != null ? fmtNum(selectedDatum.value, 1) : '—'}
-                  <span className="ml-1 text-xs text-dim">{INDICATORS.find((i) => i.id === indicator)!.unit}</span>
+                  {selectedDatum.value != null ? fmtValue(selectedDatum.value, unit) : '—'}
                 </div>
               </div>
             </div>
@@ -478,7 +591,10 @@ export default function GlobalEconomy() {
       {/* Attribution footer */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-edge px-3 py-1.5 font-mono text-[10px] text-dim">
         <span>🌍 Global Economy · {year} · {INDICATORS.find((i) => i.id === indicator)!.label}</span>
-        <span>Data: simulated series — no IMF / World Bank feed is wired to this screen yet</span>
+        <span>
+          Data: IMF World Economic Outlook (DataMapper) ·{' '}
+          {payload.source === 'cached' ? 'cached from' : 'fetched'} {payload.as_of.slice(0, 10)}
+        </span>
       </div>
     </div>
   )

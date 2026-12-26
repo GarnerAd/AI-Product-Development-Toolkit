@@ -26,6 +26,7 @@ build/
 # model weights / local caches (never ship FinBERT weights in git)
 backend/.cache/finbert-onnx/
 backend/.cache/research_stale.json
+backend/.cache/world_economy.json
 
 # node
 node_modules/
