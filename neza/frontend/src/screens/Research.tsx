@@ -337,7 +337,6 @@ export default function Research() {
             <div className="panel mb-3 p-3 font-mono text-xs text-dim">LOADING {symbol} …</div>
           )}
           {data?.error && <div className="panel mb-3 border-warn p-2 font-mono text-xs text-warn">{data.error}</div>}
-          {data?.note && <div className="panel mb-3 border-warn p-2 font-mono text-xs text-warn">{data.note}</div>}
           {backtest && (
             <div className="panel mb-3 border-live p-2 font-mono text-xs text-live">
               Backtest {backtest.strategy} · {backtest.symbol} ({backtest.source}) — Sharpe {backtest.metrics.sharpe.toFixed(2)}, CAGR {(backtest.metrics.cagr * 100).toFixed(1)}%, {backtest.metrics.trades} trades, win {Math.round(backtest.metrics.win_rate * 100)}%, max DD {(backtest.metrics.max_drawdown * 100).toFixed(1)}%

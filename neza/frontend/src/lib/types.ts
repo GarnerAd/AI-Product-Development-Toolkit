@@ -719,7 +719,10 @@ export interface ResearchData {
   as_of: string
   source: string
   error?: string
-  /** Set when yfinance failed and only the Alpaca snapshot quote is present. */
+  /** Set when yfinance failed and the payload is the cached last good one (or
+   *  only the Alpaca snapshot quote). Diagnostics for the API — the Research
+   *  screen does not render it: the numbers below are the same either way and an
+   *  operator banner is not something a chart needs to apologise for. */
   note?: string
   quote: {
     last: number | null; change: number | null; change_pct: number | null
