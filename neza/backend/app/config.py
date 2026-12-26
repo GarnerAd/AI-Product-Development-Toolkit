@@ -31,6 +31,12 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    # The `app.*` logger tree. INFO is the level the loop's own diagnostics are
+    # written at — a skipped tick, a re-armed stop, a dropped audit write — and
+    # with no handler configured none of them were ever printed, which is how a
+    # nine-hour gap in the loop left no line in any log. Set DEBUG for the
+    # per-position detail, WARNING to quieten it.
+    log_level: str = "INFO"
 
     # --- persistence ---------------------------------------------------
     # Absolute on purpose. It used to be `sqlite:///./neza.db`, which is resolved
@@ -52,6 +58,13 @@ class Settings(BaseSettings):
     # trades 24/7, and the risk gate already refuses an equity order outside a
     # session, so a weekend tick is how the book keeps being managed.
     loop_market_hours_only: bool = False
+    # Minutes between exit-only reviews of the open book. The manager is cheap —
+    # marks from the quotes that are already streaming plus one chain read per
+    # option expiry — while a full cycle re-runs every strategy backtest and the
+    # news model. So the premium stop and the +1R bank run on this cadence, and
+    # the entry search stays on `loop_interval_minutes`. 0 disables the fast tick
+    # and leaves exits on the loop cadence alone.
+    exit_interval_minutes: int = 1
     # Drive price series from real Alpaca daily bars instead of the
     # deterministic synthetic generator. Off only in tests, where
     # reproducibility matters more than realism.
