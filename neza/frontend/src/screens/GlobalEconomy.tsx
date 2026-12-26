@@ -92,6 +92,9 @@ function WorldMap({
   const vals = data.filter((d) => d.value != null).map((d) => d.value as number)
   const min = vals.length ? Math.min(...vals) : 0
   const max = vals.length ? Math.max(...vals) : 0
+  /** Only legend the hatch when a country is actually wearing it: on GDP no
+   *  country is, and a swatch for an unused symbol reads as "the data is gone". */
+  const hatched = data.filter((d) => d.value == null && COUNTRY_SHAPES[d.iso3]).length
 
   return (
     <div className="space-y-3">
@@ -172,8 +175,8 @@ function WorldMap({
       </div>
 
       {/* Legend: region hue, then the value ramp labelled with the range's own
-          ends — "low"/"high" named a direction and nothing else — then the
-          hatch swatch that a country the WEO does not report arrives wearing. */}
+          ends — "low"/"high" named a direction and nothing else — then, only
+          when a country on the map is wearing the hatch, its swatch. */}
       <div className="panel flex flex-wrap items-center gap-4 p-3 font-mono text-[10px] text-dim">
         <span className="label uppercase tracking-widest">Regions</span>
         {Object.values(REGION).map((r) => (
@@ -182,27 +185,31 @@ function WorldMap({
             {r.name}
           </span>
         ))}
-        {vals.length > 0 && (
-          <span className="ml-auto flex items-center gap-2 tabular-nums">
-            <span>{fmtValue(min, unit)}</span>
-            <span
-              className="inline-block h-2 w-16 rounded"
-              style={{
-                background: `linear-gradient(90deg, ${cv('fg', '0.3')}, ${cv('fg', '0.95')})`,
-              }}
-            />
-            <span>{fmtValue(max, unit)}</span>
-          </span>
-        )}
-        <span className={`flex items-center gap-1.5 ${vals.length > 0 ? '' : 'ml-auto'}`}>
-          <span
-            className="inline-block h-2.5 w-2.5 rounded-sm border border-edge"
-            style={{
-              background:
-                'repeating-linear-gradient(45deg, rgb(var(--c-panel)) 0 3px, rgb(var(--c-dim) / 0.7) 3px 4.5px)',
-            }}
-          />
-          no data
+        <span className="ml-auto flex items-center gap-4">
+          {vals.length > 0 && (
+            <span className="flex items-center gap-2 tabular-nums">
+              <span>{fmtValue(min, unit)}</span>
+              <span
+                className="inline-block h-2 w-16 rounded"
+                style={{
+                  background: `linear-gradient(90deg, ${cv('fg', '0.3')}, ${cv('fg', '0.95')})`,
+                }}
+              />
+              <span>{fmtValue(max, unit)}</span>
+            </span>
+          )}
+          {hatched > 0 && (
+            <span className="flex items-center gap-1.5">
+              <span
+                className="inline-block h-2.5 w-2.5 rounded-sm border border-edge"
+                style={{
+                  background:
+                    'repeating-linear-gradient(45deg, rgb(var(--c-panel)) 0 3px, rgb(var(--c-dim) / 0.7) 3px 4.5px)',
+                }}
+              />
+              no data
+            </span>
+          )}
         </span>
       </div>
     </div>
@@ -446,7 +453,7 @@ export default function GlobalEconomy() {
   const unit = payload?.indicators[indicator]?.unit ?? ''
   const countries = payload?.countries ?? []
 
-  /** A null value is a country-year the WEO does not report — greyed, not zero. */
+  /** A null value is a country-year the WEO does not report — hatched, not zero. */
   const series = useMemo<CountryDatum[]>(() => {
     if (!payload || year == null) return []
     const rows = payload.indicators[indicator]?.values ?? {}
