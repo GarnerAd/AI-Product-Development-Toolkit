@@ -9,6 +9,7 @@ nothing at all when there is no snapshot to replay.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -198,3 +199,27 @@ def test_the_screen_no_longer_invents_its_numbers() -> None:
     assert "mockValue" not in source
     assert "simulated" not in source.lower()
     assert ".economyIndicators()" in source and ".economyTrade()" in source
+
+
+def test_every_country_the_backend_reports_on_has_an_outline_to_draw() -> None:
+    """The map's geometry table is the one list neither feed can supply.
+
+    IMF keys countries by ISO3, Comtrade by UN M49 and Natural Earth's polygons
+    by numeric code, so `ISO_NUMERIC` in `worldMap.ts` is written out by hand.
+    Add a country to COUNTRIES and forget it there and the data arrives while
+    the map draws nothing for it — silent, because the map simply has no path
+    to shade. Pin the two lists to each other, and the codes to being distinct:
+    a copy-pasted numeric would draw one country twice and leave another blank.
+    """
+    sources = Path(__file__).resolve().parents[2] / "frontend" / "src"
+    table = sources / "lib" / "worldMap.ts"
+    screen = sources / "screens" / "GlobalEconomy.tsx"
+    if not table.exists() or not screen.exists():
+        pytest.skip("frontend sources are not part of this checkout")
+
+    geometry = dict(re.findall(r"([A-Z]{3}): '(\d{3})'", table.read_text(encoding="utf-8")))
+
+    assert set(geometry) == {c["iso3"] for c in we.COUNTRIES}
+    assert len(set(geometry.values())) == len(geometry)
+    # The screen still shades those outlines, rather than the bubbles they replaced.
+    assert "COUNTRY_SHAPES" in screen.read_text(encoding="utf-8")
