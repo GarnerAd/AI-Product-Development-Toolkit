@@ -171,7 +171,9 @@ function WorldMap({
         </svg>
       </div>
 
-      {/* Legend: region hue + value scale */}
+      {/* Legend: region hue, then the value ramp labelled with the range's own
+          ends — "low"/"high" named a direction and nothing else — then the
+          hatch swatch that a country the WEO does not report arrives wearing. */}
       <div className="panel flex flex-wrap items-center gap-4 p-3 font-mono text-[10px] text-dim">
         <span className="label uppercase tracking-widest">Regions</span>
         {Object.values(REGION).map((r) => (
@@ -180,11 +182,27 @@ function WorldMap({
             {r.name}
           </span>
         ))}
-        <span className="ml-auto flex items-center gap-2">
-          <span>low</span>
-          <span className="inline-block h-2 w-16 rounded" style={{ background: `linear-gradient(90deg, ${cv('dim', '0.35')}, ${cv('fg')})` }} />
-          <span>high</span>
-          <span className="ml-2">· hatched = no data</span>
+        {vals.length > 0 && (
+          <span className="ml-auto flex items-center gap-2 tabular-nums">
+            <span>{fmtValue(min, unit)}</span>
+            <span
+              className="inline-block h-2 w-16 rounded"
+              style={{
+                background: `linear-gradient(90deg, ${cv('fg', '0.3')}, ${cv('fg', '0.95')})`,
+              }}
+            />
+            <span>{fmtValue(max, unit)}</span>
+          </span>
+        )}
+        <span className={`flex items-center gap-1.5 ${vals.length > 0 ? '' : 'ml-auto'}`}>
+          <span
+            className="inline-block h-2.5 w-2.5 rounded-sm border border-edge"
+            style={{
+              background:
+                'repeating-linear-gradient(45deg, rgb(var(--c-panel)) 0 3px, rgb(var(--c-dim) / 0.7) 3px 4.5px)',
+            }}
+          />
+          no data
         </span>
       </div>
     </div>
