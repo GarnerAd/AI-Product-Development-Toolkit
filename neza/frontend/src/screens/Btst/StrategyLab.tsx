@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../../lib/api'
-import type { StrategyStatus, StrategyTrial } from '../../lib/types'
+import type { StrategyLiveRecord, StrategyStatus, StrategyTrial } from '../../lib/types'
 
 const CLASS_COLOR: Record<string, string> = {
   equity: 'text-fg',
   crypto: 'text-accent',
   any: 'text-dim',
+}
+
+const LIVE_TONE: Record<string, string> = {
+  'tape disagrees': 'text-neg',
+  'tape agrees': 'text-live',
 }
 
 function fmtParams(p: Record<string, number | number[]>): string {
@@ -15,6 +20,33 @@ function fmtParams(p: Record<string, number | number[]>): string {
 
 function fmtTs(ts: string | null): string {
   return ts ? ts.slice(0, 16).replace('T', ' ') : '—'
+}
+
+/** "14 · -0.90R" — round trips closed, and what each was worth in R. */
+function liveLabel(record: StrategyLiveRecord | null): string {
+  if (!record || !record.round_trips) return '—'
+  if (record.avg_r == null) return `${record.round_trips} · —`
+  const r = `${record.avg_r >= 0 ? '+' : ''}${record.avg_r.toFixed(2)}R`
+  return `${record.round_trips} · ${r}`
+}
+
+function liveTone(record: StrategyLiveRecord | null): string {
+  if (!record || record.avg_r == null) return 'text-dim'
+  return LIVE_TONE[record.verdict] ?? (record.avg_r < 0 ? 'text-neg' : 'text-live')
+}
+
+/** The tape's verdict and the exits that produced it, on hover. */
+function liveTitle(record: StrategyLiveRecord | null): string {
+  if (!record || !record.round_trips) return 'No closed round trips yet'
+  const mean =
+    record.avg_r == null
+      ? '—'
+      : `${record.avg_r.toFixed(2)}R${record.se_r == null ? '' : ` ± ${record.se_r.toFixed(2)}`}`
+  const exits = Object.entries(record.exits)
+    .map(([reason, v]) => `${reason} ${v.n}${v.avg_r == null ? '' : ` @ ${v.avg_r.toFixed(2)}R`}`)
+    .join(' · ')
+  const exitNote = exits ? ` — ${exits}` : ''
+  return `${record.verdict}: ${record.round_trips} round trips, mean ${mean}${exitNote}`
 }
 
 /**
@@ -27,6 +59,12 @@ function fmtTs(ts: string | null): string {
  * one symbol it could be asked to trade, and "enabled" is false once it has
  * gone `UNDERPERFORM_DAYS` nights with nothing passing, so the agent stops
  * proposing it.
+ *
+ * Live is the other half of the verdict: the round trips the rule actually
+ * closed and their mean R, replayed from the trade log. When that record says
+ * the rule has stopped paying (mean R's error bar entirely below zero, over at
+ * least twenty trips) the nightly review counts the night as a failure however
+ * well the backtest scores.
  *
  * Best / ×N come from the trial ledger (`strategy_trials`), which keeps every
  * gate verdict rather than the last one. Click a row to read its recent
@@ -76,8 +114,10 @@ export default function StrategyLab() {
         Nightly review scores each strategy on its own asset class with real bars only; a
         strategy with no real history is skipped, never invented. It follows the gate: a
         strategy stays on while the gate approves it on at least one symbol it could trade,
-        and is switched off after five nights with none passing. Weekly walk-forward tunes on
-        the first 70% and gates the held-out tail, so accepted params are out-of-sample.
+        and is switched off after five nights with none passing. Live is what the rule
+        actually realised, in R — a negative record over twenty or more round trips counts a
+        night as a failure even when the gate approves. Weekly walk-forward tunes on the first
+        70% and gates the held-out tail, so accepted params are out-of-sample.
         <button onClick={load} className="btn ml-3 border-live text-live">
           Refresh
         </button>
@@ -100,6 +140,9 @@ export default function StrategyLab() {
               </th>
               <th className="px-3 py-2 text-right font-medium" title="Consecutive nightly reviews with no symbol clearing the gate.">
                 Fails
+              </th>
+              <th className="px-3 py-2 text-right font-medium" title="Round trips the rule actually closed and their mean R, measured against the stop set at entry. The nightly review counts a night as a failure when this record says the rule has stopped paying.">
+                Live
               </th>
               <th className="px-3 py-2 text-left font-medium">Note</th>
               <th className="px-3 py-2 text-left font-medium">Active params</th>
@@ -141,6 +184,12 @@ export default function StrategyLab() {
                   <td className={`px-3 py-1.5 text-right ${r.consecutive_failures > 0 ? 'text-warn' : 'text-dim'}`}>
                     {r.reviewed ? r.consecutive_failures : '—'}
                   </td>
+                  <td
+                    className={`px-3 py-1.5 text-right ${liveTone(r.live_record)}`}
+                    title={liveTitle(r.live_record)}
+                  >
+                    {liveLabel(r.live_record)}
+                  </td>
                   <td className="px-3 py-1.5 text-[10px] text-dim">{r.note || '—'}</td>
                   <td className="px-3 py-1.5 text-[10px]">
                     {fmtParams(r.active_params)}
@@ -153,7 +202,7 @@ export default function StrategyLab() {
               if (expanded) {
                 out.push(
                   <tr key={`${r.id}-trials`} className="border-b border-edge">
-                    <td colSpan={8} className="px-3 py-2">
+                    <td colSpan={9} className="px-3 py-2">
                       {trialError && <div className="text-[10px] text-neg">{trialError}</div>}
                       {!item && !trialError && (
                         <div className="text-[10px] text-dim">LOADING …</div>
@@ -191,7 +240,7 @@ export default function StrategyLab() {
             })}
             {!rows.length && !error && (
               <tr>
-                <td colSpan={8} className="px-3 py-3 text-dim">
+                <td colSpan={9} className="px-3 py-3 text-dim">
                   LOADING …
                 </td>
               </tr>

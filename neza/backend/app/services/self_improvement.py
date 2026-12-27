@@ -1,10 +1,12 @@
 """Nightly / weekly self-improvement jobs.
 
 Nightly: re-score each registered strategy on its OWN universe and disable any
-that underperforms for N consecutive nights. The verdict is the gate's: a
-strategy is healthy while it clears the backtest gate on at least one symbol
-it could actually be asked to trade, scored one symbol at a time the way
-`StrategyAgent.propose` scores it. Weekly: a deterministic
+that underperforms for N consecutive nights. The verdict is the gate's — a
+strategy is healthy while it clears the backtest gate on at least one symbol it
+could actually be asked to trade, scored one symbol at a time the way
+`StrategyAgent.propose` scores it — with one veto from the other side: when the
+trades the rule actually took have stopped paying (`live_edge`), the night
+counts as a failure even if history still approves it. Weekly: a deterministic
 walk-forward search — expand the grid, choose the best parameterisation on the
 first 70% of the history, then gate that one choice on the untouched last 30%
 with the full trial count charged to the deflation penalty. Accepted parameters
@@ -21,14 +23,17 @@ latest row and overwrites it tomorrow.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 
 from ..db import get_session
 from ..db.models import StrategyState
-from ..services import universe
+from ..services import live_edge, universe
 from ..services.backtest import strategies as registry
 from ..services.backtest import trials
 from ..services.backtest.gate import BacktestGate
+
+logger = logging.getLogger(__name__)
 
 UNDERPERFORM_DAYS = 5
 IN_SAMPLE_FRACTION = 0.7
@@ -122,6 +127,16 @@ def nightly_review() -> dict:
     session = get_session()
     gate = BacktestGate()
     benchmark = _real_benchmark()
+    # What each rule actually realised, from the trade log. A rule can pass on
+    # years of history and still be losing on every trade it takes now, and
+    # until this the loop had no way of hearing that: the review only ever
+    # asked the backtest. A log that cannot be read costs the veto, not the
+    # review — that is the behaviour the loop had before the tape existed.
+    try:
+        live = live_edge.scorecard()["strategies"]
+    except Exception:  # noqa: BLE001 — the tape is a veto, not a dependency
+        logger.warning("could not replay the live record", exc_info=True)
+        live = {}
 
     report = []
     for strategy_id, spec in registry.STRATEGIES.items():
@@ -185,14 +200,21 @@ def nightly_review() -> dict:
             tried = len(scores)
 
         state = _state(session, strategy_id)
-        # The gate is the arbiter, and it approves one candidate at a time: a
-        # strategy is healthy tonight when it clears the gate on at least one
-        # symbol it could actually be asked to trade. Comparing a four-symbol
-        # average against a different number (0.5) than the gate itself applies
-        # (its deflated-Sharpe bar) disabled rules that the gate was approving
-        # symbol by symbol — the loop's proposals were dropped before Decision
-        # ever saw them, and the switch could never come back on.
-        if passed:
+        record = live.get(strategy_id)
+        # The gate is the arbiter of the backtest, and it approves one candidate
+        # at a time: a strategy is healthy tonight when it clears the gate on at
+        # least one symbol it could actually be asked to trade. Comparing a
+        # four-symbol average against a different number (0.5) than the gate
+        # itself applies (its deflated-Sharpe bar) disabled rules that the gate
+        # was approving symbol by symbol — the loop's proposals were dropped
+        # before Decision ever saw them, and the switch could never come back on.
+        #
+        # The tape gets a veto of its own, on the same terms: a night is a
+        # failure when the gate rejects the rule OR when the trades it actually
+        # took say it has stopped paying (see `live_edge`). History can be
+        # right and the market wrong about it; after five such nights the rule
+        # is switched off, exactly as one that never passed the gate was.
+        if passed and not live_edge.disagrees(record):
             state.consecutive_failures = 0
             state.enabled = 1
         else:
@@ -201,8 +223,10 @@ def nightly_review() -> dict:
                 state.enabled = 0
         state.last_score = round(avg, 4)
         params_note = " · scored tuned params" if params_label == "tuned" else ""
+        live_note = live_edge.note(record)
         state.note = (
             f"avg deflated Sharpe {avg:.3f} over {basis}; gate passed {passed}/{tried}{params_note}"
+            + (f" · {live_note}" if live_note else "")
         )
         report.append({
             "strategy": strategy_id,
@@ -212,6 +236,16 @@ def nightly_review() -> dict:
             "enabled": bool(state.enabled),
             "failures": state.consecutive_failures,
             "basis": basis,
+            # None until the rule has closed a trade: no record is not a pass.
+            "live_record": (
+                {
+                    "round_trips": record["round_trips"],
+                    "avg_r": record["avg_r"],
+                    "verdict": record["verdict"],
+                }
+                if live_note
+                else None
+            ),
         })
 
     session.commit()

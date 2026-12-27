@@ -46,11 +46,15 @@ def strategies_status() -> dict:
     """Verdict of the nightly review and the last accepted walk-forward params."""
     from ...db import get_session
     from ...db.models import StrategyState
+    from ...services import live_edge
 
     session = get_session()
     try:
         rows = {row.name: row for row in session.query(StrategyState).all()}
         ledger = trials.summary_by_strategy()
+        # What each rule actually realised, replayed from the trade log: the
+        # half of the verdict the nightly review weighs against the backtest.
+        tape = live_edge.scorecard()["strategies"]
         out = []
         for key, spec in strategies.STRATEGIES.items():
             row = rows.get(key)
@@ -78,11 +82,20 @@ def strategies_status() -> dict:
                     "tuned_params": tuned,
                     "active_params": {**spec["default_params"], **tuned},
                     "updated_at": row.updated_at.isoformat() if row is not None and row.updated_at else None,
+                    "live_record": tape.get(key),
                 }
             )
     finally:
         session.close()
     return {"strategies": out}
+
+
+@router.get("/strategies/live")
+def strategies_live() -> dict:
+    """The live record per strategy: closed round trips, realised R, and exits."""
+    from ...services import live_edge
+
+    return live_edge.scorecard()
 
 
 @router.get("/strategies/history")

@@ -402,6 +402,26 @@ export interface StrategyInfo {
   symbol?: string | null
 }
 
+/** What a strategy's closed trades realised, replayed in R from the trade log. */
+export interface StrategyLiveRecord {
+  strategy: string
+  /** Closed round trips, matched FIFO against the lots that opened them. */
+  round_trips: number
+  /** Round trips with a usable entry stop — only these have an R. */
+  scored: number
+  wins: number
+  losses: number
+  win_rate: number | null
+  /** Mean R per round trip and its standard error. */
+  avg_r: number | null
+  se_r: number | null
+  total_r: number | null
+  /** Round trips and their mean R, split by the exit that closed them. */
+  exits: Record<string, { n: number; avg_r: number | null }>
+  /** "too few to say" | "tape agrees" | "tape disagrees" | "inconclusive" | "no live record" */
+  verdict: string
+}
+
 /** A strategy plus the verdict of the nightly review / weekly walk-forward. */
 export interface StrategyStatus extends StrategyInfo {
   enabled: boolean
@@ -417,6 +437,8 @@ export interface StrategyStatus extends StrategyInfo {
   tuned_params: Record<string, number>
   active_params: Record<string, number | number[]>
   updated_at: string | null
+  /** Null until the rule has closed a trade. */
+  live_record: StrategyLiveRecord | null
 }
 
 /** One gate verdict from the trial ledger — never overwritten. */

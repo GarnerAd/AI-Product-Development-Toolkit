@@ -317,3 +317,83 @@ def test_ibkr_unavailable_without_gateway() -> None:
     assert broker.is_available() is False
     with pytest.raises(BrokerUnavailable):
         broker.place_order(Order(symbol="AAPL", side=Side.BUY, quantity=10))
+
+
+def _patch_live(monkeypatch: pytest.MonkeyPatch, records: dict[str, dict]) -> None:
+    """Stand in for the trade log: the review reads these realised records."""
+    monkeypatch.setattr(
+        si.live_edge, "scorecard", lambda *args, **kwargs: {"strategies": records}
+    )
+
+
+def _live_record(n: int, r: float, verdict: str) -> dict:
+    return {"round_trips": n, "avg_r": r, "se_r": 0.0, "verdict": verdict}
+
+
+def test_nightly_review_counts_a_losing_live_record_as_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gate approves a rule the tape says has stopped paying: that night fails.
+
+    The backtest is scored on years of history; the tape is the money the rule
+    actually made. When the second contradicts the first the night counts as a
+    failure, so the rule is switched off the way a rule that never passed the
+    gate was, instead of being re-scored healthy forever.
+    """
+    _patch_real_data(monkeypatch)
+    _patch_gate(monkeypatch, score=0.5)  # every symbol clears the gate
+    _patch_live(monkeypatch, {"breakout": _live_record(24, -0.9, "tape disagrees")})
+
+    report = nightly_review()
+
+    breakout = next(r for r in report["reviewed"] if r["strategy"] == "breakout")
+    quiet = next(r for r in report["reviewed"] if r["strategy"] == "momentum_n")
+    assert breakout["passed"] >= 1
+    assert breakout["failures"] == 1
+    assert breakout["live_record"] == {
+        "round_trips": 24,
+        "avg_r": -0.9,
+        "verdict": "tape disagrees",
+    }
+    # A rule with no closed trades is not guilty by association.
+    assert quiet["live_record"] is None
+    assert quiet["failures"] == 0
+
+    session = get_session()
+    state = session.get(StrategyState, "breakout")
+    session.close()
+    assert state.note.endswith("live: 24 round trips, mean -0.90R±0.00 — tape disagrees")
+
+
+def test_nightly_review_switches_off_a_rule_the_tape_keeps_refusing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Five nights of a negative live record, and the gate is overruled."""
+    _patch_real_data(monkeypatch)
+    _patch_gate(monkeypatch, score=0.5)
+    _patch_live(monkeypatch, {"breakout": _live_record(24, -0.9, "tape disagrees")})
+
+    for _ in range(si.UNDERPERFORM_DAYS):
+        nightly_review()
+
+    session = get_session()
+    state = session.get(StrategyState, "breakout")
+    session.close()
+    assert state.consecutive_failures == si.UNDERPERFORM_DAYS
+    assert state.enabled == 0
+
+
+def test_nightly_review_leaves_a_rule_the_tape_agrees_with_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live record that clears its error bar is not a reason to touch the switch."""
+    _patch_real_data(monkeypatch)
+    _patch_gate(monkeypatch, score=0.5)
+    _patch_live(monkeypatch, {"breakout": _live_record(24, 0.4, "tape agrees")})
+
+    report = nightly_review()
+
+    breakout = next(r for r in report["reviewed"] if r["strategy"] == "breakout")
+    assert breakout["failures"] == 0
+    assert breakout["enabled"] is True
+    assert breakout["live_record"]["verdict"] == "tape agrees"

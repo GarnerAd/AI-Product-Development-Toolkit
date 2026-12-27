@@ -231,6 +231,9 @@ def test_strategy_status_reports_review_and_tuned_params() -> None:
     assert momentum["tuned_params"] == {"lookback": 126}
     assert momentum["active_params"]["lookback"] == 126
     assert momentum["live"] is True
+    # No closed trades in this database, so there is no live record to report
+    # — which is not the same as a good one.
+    assert momentum["live_record"] is None
 
     untouched = rows["rsi2_trend_reversal"]
     assert untouched["reviewed"] is False
