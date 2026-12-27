@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.agents.manager import PositionManagerAgent
+from app.agents.manager import PRUNE_EMPTY_READS, PositionManagerAgent
 from app.brokers import BrokerPosition, BrokerUnavailable, PaperBroker
 from app.brokers.base import BrokerOrder
 from app.db import init_db
@@ -203,7 +203,8 @@ def test_a_plan_for_a_symbol_nothing_holds_is_dropped() -> None:
     )
     assert exit_plan.load("JNJ") is not None
 
-    PositionManagerAgent(broker=broker).manage(prices={"ETH/USD": ENTRY})
+    for _ in range(PRUNE_EMPTY_READS):
+        PositionManagerAgent(broker=broker).manage(prices={"ETH/USD": ENTRY})
 
     assert exit_plan.load("JNJ") is None, "a plan with no position behind it is noise"
     assert exit_plan.load("ETH/USD") is not None, "the held position keeps its contract"
@@ -214,9 +215,57 @@ def test_an_orphan_plan_is_dropped_even_when_nothing_needs_doing() -> None:
     broker = PaperBroker()                               # nothing held at all
     _save_plan(symbol="XOM", entry=110.0, stop=100.0, target=130.0, atr=4.0, risk_per_unit=10.0)
 
-    PositionManagerAgent(broker=broker).manage()
+    for _ in range(PRUNE_EMPTY_READS):
+        PositionManagerAgent(broker=broker).manage()
 
     assert exit_plan.load("XOM") is None
+
+
+def test_one_missed_book_read_does_not_rewrite_the_contract() -> None:
+    """The plan is the trade's word, not a form the book refills each cycle.
+
+    DOGE/USD opened on 2026-12-19 with a 0.0629 target and was adopted again at
+    0.0601 on the 24th and 0.0596 on the 25th: a single empty position read
+    dropped the plan, and the next cycle rebuilt it from the average entry and
+    that day's ATR. The trade had not changed its mind — only its paperwork.
+    """
+    held = _broker()                                     # holds ETH/USD
+    blind = PaperBroker()                                # the same book, one read later
+    _save_plan()
+
+    PositionManagerAgent(broker=blind).manage()
+
+    plan = exit_plan.load("ETH/USD")
+    assert plan is not None, "one empty read is a flicker, not a flat position"
+    assert plan.target == pytest.approx(TARGET), "the target is not re-derived from today's ATR"
+    assert plan.missed_reads == 1
+
+    actions = PositionManagerAgent(broker=held).manage(prices={"ETH/USD": ENTRY})
+
+    assert not any("adopted" in a.reason for a in actions), "the contract is not rebuilt"
+    plan = exit_plan.load("ETH/USD")
+    assert plan.target == pytest.approx(TARGET), "still the original contract"
+    assert not any("adopted" in note for note in plan.history), "no new contract was written"
+    assert plan.missed_reads == 0, "the read that found it resets the count"
+
+
+def test_the_empty_reads_have_to_be_consecutive() -> None:
+    """Two misses, one read that finds it, two more: the count starts over."""
+    held = _broker()
+    blind = PaperBroker()
+    _save_plan()
+
+    for _ in range(PRUNE_EMPTY_READS - 1):
+        PositionManagerAgent(broker=blind).manage()
+    assert exit_plan.load("ETH/USD") is not None, "two empty reads are not an orphan yet"
+
+    PositionManagerAgent(broker=held).manage(prices={"ETH/USD": ENTRY})   # seen again
+    for _ in range(PRUNE_EMPTY_READS - 1):
+        PositionManagerAgent(broker=blind).manage()
+    assert exit_plan.load("ETH/USD") is not None, "the run restarted from the read that found it"
+
+    PositionManagerAgent(broker=blind).manage()
+    assert exit_plan.load("ETH/USD") is None, "three in a row is a position that is gone"
 
 
 def test_a_plan_without_a_resting_stop_is_re_armed() -> None:
@@ -384,9 +433,10 @@ def test_dust_left_by_a_full_sell_is_not_a_position() -> None:
     broker = _DustBroker()
     _save_plan(symbol="XRP/USD")
 
-    actions = PositionManagerAgent(broker=broker).manage(prices={"XRP/USD": ENTRY})
+    actions = [PositionManagerAgent(broker=broker).manage(prices={"XRP/USD": ENTRY})
+               for _ in range(PRUNE_EMPTY_READS)]
 
-    assert actions == [], "dust is nothing to manage"
+    assert actions == [[]] * PRUNE_EMPTY_READS, "dust is nothing to manage"
     assert broker.arm_attempts == [], "an order for 1e-09 is a 422, not a stop"
     assert exit_plan.load("XRP/USD") is None, "and the plan it left is an orphan"
 

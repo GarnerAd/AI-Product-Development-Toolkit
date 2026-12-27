@@ -4,7 +4,7 @@ import {
   type IChartApi, type IPriceLine, type ISeriesApi, type MouseEventParams, type UTCTimestamp,
 } from 'lightweight-charts'
 import { api } from '../../lib/api'
-import { fmtNum } from '../../lib/format'
+import { fmtNum, parseTs } from '../../lib/format'
 import { chartColor } from '../../lib/theme'
 import type { Candle, ExitPlanView } from '../../lib/types'
 
@@ -23,11 +23,47 @@ function dp(price: number): number {
   return price < 1 ? 6 : price < 10 ? 4 : 2
 }
 
+/** Local date + time for a backend timestamp; '' when it will not parse. */
+function stamp(iso: string | null | undefined): string {
+  if (!iso) return ''
+  const d = parseTs(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleString(undefined, {
+    day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+  })
+}
+
+/**
+ * The bars a plan's levels belong to: the bar the plan was opened in, and every
+ * one after it.
+ *
+ * A level is a promise made on a date, so it must not be drawn across candles
+ * that predate it. A price line spans the whole pane whatever the position's
+ * age — DOGE/USD's 25 Dec target of 0.0596 was painted over 8 Dec bars and read
+ * as "the target was touched and never taken", when there was neither a
+ * position nor a target on the 8th. The levels are series clipped to `opened_at`
+ * instead, and the header says when the plan started.
+ *
+ * The bar that *contains* `opened_at` is kept: a candle is stamped at its open,
+ * so a plan opened at 22:08 has no bar of its own on the daily interval and the
+ * level would vanish from the 1D chart until the next one printed.
+ */
+function planBars(candles: Candle[], plan: ExitPlanView | null): Candle[] {
+  if (!plan) return []
+  const opened = parseTs(plan.opened_at).getTime() / 1000
+  if (!Number.isFinite(opened)) return candles
+  const first = candles.findIndex((c) => c.time >= opened)
+  if (first < 0) return candles.slice(-1)      // opened inside the last bar shown
+  return candles.slice(Math.max(first - 1, 0))
+}
+
 /**
  * A position's chart with its exit contract drawn on it: entry, stop-loss,
  * take-profit and the live last price as horizontal lines. The plan is the
  * PositionManager's ledger row; the last price updates with every portfolio
- * poll so the lines move with the book.
+ * poll so the lines move with the book. The three plan levels are clipped to
+ * the plan's own life (`opened_at`) so a level can never appear to predate the
+ * position that owns it.
  */
 export default function PositionChart({
   symbol, plan, lastPrice,
@@ -38,7 +74,7 @@ export default function PositionChart({
 }) {
   const el = useRef<HTMLDivElement>(null)
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
-  const planLines = useRef<IPriceLine[]>([])
+  const planSeries = useRef<ISeriesApi<'Line'>[]>([])
   const lastLine = useRef<IPriceLine | null>(null)
   const lastCandle = useRef<Candle | null>(null)
   const [candles, setCandles] = useState<Candle[]>([])
@@ -48,6 +84,8 @@ export default function PositionChart({
   const [err, setErr] = useState<string | null>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const fitted = useRef(false)
+  // The bars the plan's levels belong to — see `planBars`.
+  const bars = useMemo(() => planBars(candles, plan), [candles, plan])
 
   useEffect(() => {
     let alive = true
@@ -102,7 +140,7 @@ export default function PositionChart({
       series.current = null
       chartRef.current = null
       lastCandle.current = null
-      planLines.current = []
+      planSeries.current = []
       lastLine.current = null
       ch.remove()
     }
@@ -146,19 +184,31 @@ export default function PositionChart({
   }, [lastPrice, candles])
 
   // Plan levels: redrawn when the plan (a ratcheting stop) or the data changes.
+  // They are line series over the bars the plan has existed for, not price
+  // lines: a price line spans the whole pane, so a level opened yesterday was
+  // drawn across last week's candles and looked like a promise that was broken.
   useEffect(() => {
-    const s = series.current
-    if (!s) return
-    for (const line of planLines.current) s.removePriceLine(line)
-    planLines.current = []
-    if (!plan) return
+    const ch = chartRef.current
+    if (!ch) return
+    for (const line of planSeries.current) ch.removeSeries(line)
+    planSeries.current = []
+    if (!plan || bars.length === 0) return
     const add = (price: number, color: string, title: string, style: LineStyle) => {
-      planLines.current.push(s.createPriceLine({ price, color, lineWidth: 1, lineStyle: style, axisLabelVisible: true, title }))
+      const line = ch.addLineSeries({
+        color, lineWidth: 1, lineStyle: style, title,
+        // The default price line on a series is the same full-pane stroke.
+        priceLineVisible: false,
+        lastValueVisible: true,
+        crosshairMarkerVisible: false,
+        priceFormat: { type: 'price', precision: dp(price), minMove: 1 / 10 ** dp(price) },
+      })
+      line.setData(bars.map((c) => ({ time: c.time as UTCTimestamp, value: price })))
+      planSeries.current.push(line)
     }
     add(plan.entry, chartColor('dim'), `ENTRY ${fmtNum(plan.entry, dp(plan.entry))}`, LineStyle.Dotted)
     add(plan.stop, chartColor('neg'), `STOP ${fmtNum(plan.stop, dp(plan.stop))}`, LineStyle.Solid)
     add(plan.target, chartColor('pos'), `TARGET ${fmtNum(plan.target, dp(plan.target))}`, LineStyle.Solid)
-  }, [plan, candles])
+  }, [plan, bars])
 
   const r = useMemo(
     () => (plan && lastPrice != null && plan.risk_per_unit > 0
@@ -183,6 +233,9 @@ export default function PositionChart({
             <span className="text-dim">
               target <span className="text-pos">{fmtNum(plan.target, dp(plan.target))}</span>
               {toTarget != null && <span> ({toTarget.toFixed(1)}%)</span>}
+            </span>
+            <span className="text-dim">
+              levels since <span className="text-fg">{stamp(plan.opened_at) || '—'}</span>
             </span>
             <span className="text-dim">{plan.strategy_id ?? '—'}</span>
           </>

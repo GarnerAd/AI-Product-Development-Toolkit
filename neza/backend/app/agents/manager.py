@@ -69,6 +69,12 @@ NEWS_EXIT = -0.5
 # A stop order that has just triggered is still working at the venue; racing it
 # with a market sell would sell the position twice.
 STOP_BREACH_BUFFER = 0.005
+# How many empty book reads in a row it takes to call a plan an orphan. One is
+# not enough: the venue's position list drops a holding for a cycle now and
+# then — a dust sliver vanishing between two polls, a fill that has not settled
+# — and a plan thrown away is re-derived by the next adoption from the average
+# entry and *that day's* ATR.
+PRUNE_EMPTY_READS = 3
 
 
 class PositionManagerAgent(BaseAgent):
@@ -144,6 +150,17 @@ class PositionManagerAgent(BaseAgent):
         Four of them had piled up (ETH/USD, JNJ, NVDA, XOM), so
         `/api/portfolio/exit-plans` listed ten plans for six positions and the
         dashboard drew stop and target levels for symbols nothing was holding.
+
+        One empty read is not the book's last word, though. A plan thrown away
+        is re-derived by the next adoption — from the average entry and *that
+        day's* ATR — so a single missed read silently rewrites a live contract:
+        DOGE/USD was opened on 2026-12-19 with a 0.0629 target, adopted again at
+        18:47 on the 24th with 0.0601, and again at 22:08 on the 25th with
+        0.0596, the same position on its third contract with nothing in the
+        record to say it had ever been anything else. The miss is therefore
+        counted on the plan (`missed_reads`) and only `PRUNE_EMPTY_READS` in a
+        row is treated as a position that is really gone; any read that finds
+        the symbol resets the count.
         """
         held = {
             exit_plan.bare(position.symbol)
@@ -152,10 +169,29 @@ class PositionManagerAgent(BaseAgent):
         }
         for row in exit_plan.list_plans():
             symbol = row.get("symbol")
-            if not symbol or exit_plan.bare(symbol) in held:
+            if not symbol:
+                continue
+            plan = exit_plan.ExitPlan(**row)
+            if exit_plan.bare(symbol) in held:
+                if plan.missed_reads:
+                    # Back in the book: the run of empty reads is broken, so the
+                    # next miss starts counting from one again.
+                    plan.missed_reads = 0
+                    exit_plan.save(plan)
+                continue
+            plan.missed_reads += 1
+            if plan.missed_reads < PRUNE_EMPTY_READS:
+                exit_plan.save(plan)
+                logger.info(
+                    "exit plan kept for %s: the book read missed it (%d of %d)",
+                    symbol, plan.missed_reads, PRUNE_EMPTY_READS,
+                )
                 continue
             exit_plan.clear(symbol)
-            logger.info("exit plan dropped — nothing held in %s", symbol)
+            logger.info(
+                "exit plan dropped — nothing held in %s after %d empty reads",
+                symbol, plan.missed_reads,
+            )
 
     # --- one position ---------------------------------------------------
     def _review(self, position, symbol: str, price: float, news_scores: dict, now: datetime) -> list[ExitAction]:

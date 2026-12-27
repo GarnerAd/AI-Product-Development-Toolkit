@@ -119,6 +119,11 @@ class ExitPlan:
     # manager must not confuse with a share price.
     instrument: str = "equity"
     expiry: str | None = None    # ISO date; options only — the hard deadline
+    # Empty book reads in a row while this plan was live. The manager prunes an
+    # orphan only after several of them (PositionManagerAgent's
+    # `PRUNE_EMPTY_READS`) because a single missed read used to throw the
+    # contract away and let the next adoption invent a new one.
+    missed_reads: int = 0
 
     # --- derived values -------------------------------------------------
     @property
