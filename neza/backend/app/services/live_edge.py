@@ -231,8 +231,12 @@ def note(record: dict | None) -> str | None:
     return f"live: {trips} round trips, mean {avg:+.2f}R{band} — {record['verdict']}"
 
 
-def scorecard(session=None) -> dict:
-    """The whole live record, rebuilt from the trade log. Cheap to recompute."""
+def trips(session=None) -> list[dict]:
+    """Every closed round trip in the trade log, oldest first. Cheap to replay.
+
+    The same replay the scorecard is built from, handed out as rows so the
+    bankroll (`services/stake.settle`) can book each trip against its rule.
+    """
     from ..db import get_session
     from ..db.models import Trade
 
@@ -240,17 +244,21 @@ def scorecard(session=None) -> dict:
     if own_session:
         session = get_session()
     try:
-        trips = round_trips(session.query(Trade).all())
+        return round_trips(session.query(Trade).all())
     finally:
         if own_session:
             session.close()
 
-    strategies = by_strategy(trips)
+
+def scorecard(session=None) -> dict:
+    """The whole live record, rebuilt from the trade log. Cheap to recompute."""
+    trips_ = trips(session)
+    strategies = by_strategy(trips_)
     return {
         "as_of": datetime.now(timezone.utc).isoformat(),
         "min_round_trips": MIN_ROUND_TRIPS,
-        "round_trips": len(trips),
-        "scored": sum(1 for trip in trips if trip["r"] is not None),
+        "round_trips": len(trips_),
+        "scored": sum(1 for trip in trips_ if trip["r"] is not None),
         "strategies": {k: v for k, v in strategies.items() if k != UNATTRIBUTED},
         "unattributed": strategies.get(UNATTRIBUTED),
     }

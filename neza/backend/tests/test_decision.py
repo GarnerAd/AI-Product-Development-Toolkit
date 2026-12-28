@@ -227,3 +227,53 @@ def test_equity_picked_when_market_open() -> None:
     )
     assert decision is not None
     assert "/" not in decision.symbol  # equity wins on confidence during hours
+
+
+def test_a_rule_with_no_stake_left_is_not_in_the_cycle() -> None:
+    """A factor of zero is not a small bet: the rule is not asked at all."""
+    decision = DecisionAgent().decide(
+        _report(),
+        [_proposal("AAPL", 0.8)],
+        PortfolioSnapshot(nav=1_000_000.0, positions=[]),
+        {"AAPL": 100.0},
+        sizing={"momentum_n": {"factor": 0.0, "note": "bankroll 0.0R of 8"}},
+    )
+    assert decision is None
+
+
+def test_a_rich_rule_outranks_a_poor_one_on_the_same_confidence() -> None:
+    """The bankroll is a vote on which idea gets the capital, not just its size."""
+    rich = _proposal("AAPL", 0.6).model_copy(update={"strategy_id": "breakout"})
+    poor = _proposal("KO", 0.6)
+    decision = DecisionAgent().decide(
+        _report(),
+        [poor, rich],
+        PortfolioSnapshot(nav=1_000_000.0, positions=[]),
+        {"AAPL": 100.0, "KO": 100.0},
+        sizing={
+            "breakout": {"factor": 2.0, "note": "tape agrees · bankroll 16.0R of 8"},
+            "momentum_n": {"factor": 0.5, "note": "bankroll 4.0R of 8"},
+        },
+    )
+    assert decision is not None
+    assert decision.symbol == "AAPL"
+
+
+def test_the_sizing_factor_scales_the_trade_and_says_so() -> None:
+    par = DecisionAgent().decide(
+        _report(),
+        [_proposal("AAPL", 0.6)],
+        PortfolioSnapshot(nav=1_000_000.0, positions=[]),
+        {"AAPL": 100.0},
+    )
+    rich = DecisionAgent().decide(
+        _report(),
+        [_proposal("AAPL", 0.6)],
+        PortfolioSnapshot(nav=1_000_000.0, positions=[]),
+        {"AAPL": 100.0},
+        sizing={"momentum_n": {"factor": 2.0, "note": "tape agrees · bankroll 16.0R of 8"}},
+    )
+    assert par is not None and rich is not None
+    assert rich.quantity == pytest.approx(par.quantity * 2.0, rel=1e-3)
+    assert "sized 2.00×" in rich.rationale
+    assert "sized" not in par.rationale  # the ordinary size needs no explanation

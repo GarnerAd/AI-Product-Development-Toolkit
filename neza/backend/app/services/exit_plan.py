@@ -241,6 +241,7 @@ def build(
     news_score: float | None = None,
     now: datetime | None = None,
     target_weight: float = 1.0,
+    size_factor: float = 1.0,
 ) -> ExitPlan | None:
     """Size the trade from its own risk and place stop + target off volatility."""
     if price <= 0 or nav <= 0:
@@ -248,22 +249,30 @@ def build(
     weight = min(max(float(target_weight), 0.0), 1.0)
     if weight <= 0.0:
         return None  # the strategy asked for no exposure today
+    # What the rule has earned the right to risk (`services/stake`): the bankroll
+    # and the tape's verdict, as one multiplier. Zero is not a small bet, it is a
+    # rule with nothing left to stake, and it gets no trade at all.
+    tilt = float(size_factor)
+    if tilt <= 0.0:
+        return None
 
     atr = daily_move(symbol, price)
     risk_per_unit = STOP_ATR_MULT * atr
     # Confidence tilts the bet between 60% and 100% of the risk budget. It never
     # turns a weak signal into a large one — that is how a noisy model blows up.
     conf = min(max(confidence, 0.0), 1.0)
-    budget = nav * RISK_PER_TRADE * (0.6 + 0.4 * conf) * weight
+    budget = nav * RISK_PER_TRADE * (0.6 + 0.4 * conf) * weight * tilt
     quantity = budget / risk_per_unit
 
     notional = quantity * price
     # The cap has to carry the same confidence tilt as the risk budget. Without
     # it, any name whose 2 ATR stop is close enough pins to the ceiling and every
     # confidence ends up the same size — the budget stops mattering entirely.
-    max_notional = nav * MAX_NOTIONAL_PCT * (0.6 + 0.4 * conf) * weight
+    max_notional = nav * MAX_NOTIONAL_PCT * (0.6 + 0.4 * conf) * weight * tilt
     if "/" in symbol:
         max_notional *= CRYPTO_SIZE_FACTOR
+    # The floor is deliberately not tilted: it exists so a trade is worth the
+    # slippage at all, and a rule on half a bankroll still has to clear it.
     min_notional = nav * MIN_NOTIONAL_PCT * weight
     if notional > max_notional:
         quantity = max_notional / price
@@ -300,16 +309,18 @@ def option_premium_budget(
     confidence: float,
     premium_pct: float = DEFAULT_OPTION_PREMIUM_PCT,
     target_weight: float = 1.0,
+    size_factor: float = 1.0,
 ) -> float:
     """The most premium one option idea may risk, in dollars.
 
     Shared by the selector's cost cap and by `build_option` so that the two can
     never disagree: a contract above this cannot be bought even once, and sizing
-    divides exactly this number by the debit.
+    divides exactly this number by the debit. `size_factor` is the rule's own
+    claim on the budget (`services/stake`), the same tilt the share path gets.
     """
     weight = min(max(float(target_weight), 0.0), 1.0)
     conf = min(max(confidence, 0.0), 1.0)
-    return max(nav, 0.0) * premium_pct * (0.6 + 0.4 * conf) * weight
+    return max(nav, 0.0) * premium_pct * (0.6 + 0.4 * conf) * weight * max(float(size_factor), 0.0)
 
 
 def build_option(
@@ -326,6 +337,7 @@ def build_option(
     target_weight: float = 1.0,
     premium_pct: float = DEFAULT_OPTION_PREMIUM_PCT,
     max_contracts: int = DEFAULT_OPTION_MAX_CONTRACTS,
+    size_factor: float = 1.0,
 ) -> ExitPlan | None:
     """Size a long-premium trade in whole contracts.
 
@@ -338,10 +350,14 @@ def build_option(
     returned plan is in the same unit: entry = the debit, stop = −50% of it,
     target = a double.
     """
-    if cost <= 0 or nav <= 0:
+    if cost <= 0 or nav <= 0 or float(size_factor) <= 0.0:
         return None
     budget = option_premium_budget(
-        nav=nav, confidence=confidence, premium_pct=premium_pct, target_weight=target_weight
+        nav=nav,
+        confidence=confidence,
+        premium_pct=premium_pct,
+        target_weight=target_weight,
+        size_factor=size_factor,
     )
     quantity = min(float(math.floor(budget / cost)), float(max(1, max_contracts)))
     if quantity <= 0:

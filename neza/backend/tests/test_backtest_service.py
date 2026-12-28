@@ -241,6 +241,42 @@ def test_strategy_status_reports_review_and_tuned_params() -> None:
     assert rows["xsec_momentum"]["panel"] is True
 
 
+def test_strategy_status_shows_the_bankroll_and_any_funded_challenger() -> None:
+    """The dashboard says what a rule has left to stake, and the children it paid for."""
+    from app.api.routes.backtest import strategies_status
+    from app.db import get_session, init_db
+    from app.db.models import StrategyState
+
+    init_db("sqlite://")
+    session = get_session()
+    session.add(StrategyState(name="breakout", enabled=1, stake_r=12.0, dry_sessions=1))
+    session.add(
+        StrategyState(
+            name="breakout#2",
+            enabled=1,
+            parent="breakout",
+            stake_r=4.0,
+            dry_sessions=0,
+            note="funded by breakout: 4R of its own bankroll",
+        )
+    )
+    session.commit()
+    session.close()
+
+    rows = {row["id"]: row for row in strategies_status()["strategies"]}
+
+    assert rows["breakout"]["stake_r"] == 12.0
+    assert rows["breakout"]["dry_sessions"] == 1
+    assert rows["breakout"]["dead"] is False
+    assert rows["breakout"]["parent"] is None
+    # The challenger is a rule of its own, listed beside the parent it was paid for by.
+    challenger = rows["breakout#2"]
+    assert challenger["parent"] == "breakout"
+    assert challenger["stake_r"] == 4.0
+    assert challenger["live"] is True
+    assert "challenger 2" in challenger["name"]
+
+
 def test_default_window_matches_the_agent_gate() -> None:
     """BTST must sample the same window the gate judges, or it predicts nothing."""
     from app.schemas.backtest import BacktestRequest, OptimizationRequest

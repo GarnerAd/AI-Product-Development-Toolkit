@@ -60,6 +60,18 @@ class StrategyState(Base):
     # agent kept proposing the hardcoded default forever.
     params_json = Column(Text, nullable=True)
     updated_at = Column(DateTime)
+    # --- the bankroll, in R (`services/stake`). A rule is funded with a stake,
+    # every round trip it closes is folded into it, and the stake decides both
+    # the size of the bet and whether the rule may still trade at all. NULL means
+    # never settled: the first settlement seeds it from the record it already has.
+    stake_r = Column(Float, nullable=True)
+    stake_at = Column(DateTime, nullable=True)       # trips closed after this
+    dry_sessions = Column(Integer, nullable=True)    # sessions with a shot, no win
+    last_shot_at = Column(DateTime, nullable=True)   # last proposal that cleared the gate
+    died_at = Column(DateTime, nullable=True)        # None while the rule is alive
+    # The rule that paid for this one to exist, for a funded challenger
+    # (`breakout#2` was bought by `breakout`); None for a first-generation rule.
+    parent = Column(String, nullable=True)
 
 
 class StrategyTrial(Base):

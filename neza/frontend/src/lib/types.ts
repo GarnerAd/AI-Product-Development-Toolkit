@@ -439,6 +439,14 @@ export interface StrategyStatus extends StrategyInfo {
   updated_at: string | null
   /** Null until the rule has closed a trade. */
   live_record: StrategyLiveRecord | null
+  /** Bankroll in R — what the rule has left to stake. Null until first settled. */
+  stake_r: number | null
+  /** Sessions with a shot at the market and no winning round trip. */
+  dry_sessions: number
+  /** Out of bankroll or out of patience: off, until a walk-forward revives it. */
+  dead: boolean
+  /** The rule that paid for this challenger to exist, if it is one. */
+  parent: string | null
 }
 
 /** One gate verdict from the trial ledger — never overwritten. */

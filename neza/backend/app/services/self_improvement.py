@@ -16,6 +16,14 @@ hardcoded default.
 Neither job scores a strategy on synthetic prices: `real_close_series` returns
 None when real bars are unavailable and the strategy is skipped, not failed.
 
+The nightly review also settles the bankroll (`services/stake`) before it scores
+anything: every round trip the tape has closed is booked against the rule that
+took it, a session in which a rule had a shot and banked no winner counts against
+its patience, and a rule that has spent its stake is stood down — and stays down
+until the weekly walk-forward accepts it again on bars it never saw. A rule that
+has doubled its stake pays for a challenger of its own family out of it, which
+enters the world with a bankroll of its own to lose.
+
 Every nightly verdict is also appended to the trial ledger (`backtest.trials`)
 so the score and rejection reasons survive: `StrategyState` only holds the
 latest row and overwrites it tomorrow.
@@ -28,7 +36,7 @@ from datetime import datetime, timezone
 
 from ..db import get_session
 from ..db.models import StrategyState
-from ..services import live_edge, universe
+from ..services import live_edge, stake, universe
 from ..services.backtest import strategies as registry
 from ..services.backtest import trials
 from ..services.backtest.gate import BacktestGate
@@ -127,6 +135,15 @@ def nightly_review() -> dict:
     session = get_session()
     gate = BacktestGate()
     benchmark = _real_benchmark()
+    # The bankroll first: book every round trip the tape has closed since last
+    # night's settlement, count a dry session where a rule was given a shot and
+    # banked nothing, and stand down whatever has run out of money or patience
+    # (`services/stake`). A settlement that cannot be made costs the bankroll
+    # its night, not the review: the gate still gets to score the rules.
+    try:
+        stake.settle(session, live_edge.trips())
+    except Exception:  # noqa: BLE001 — bookkeeping, not a dependency
+        logger.warning("could not settle the bankrolls", exc_info=True)
     # What each rule actually realised, from the trade log. A rule can pass on
     # years of history and still be losing on every trade it takes now, and
     # until this the loop had no way of hearing that: the review only ever
@@ -221,11 +238,21 @@ def nightly_review() -> dict:
             state.consecutive_failures = (state.consecutive_failures or 0) + 1
             if state.consecutive_failures >= UNDERPERFORM_DAYS:
                 state.enabled = 0
+        # A rule that has spent its bankroll has nothing left to stake, so a
+        # backtest that still approves it does not bring it back: only the
+        # weekly walk-forward can revive a dead rule, and only on bars it never
+        # saw (`stake.revive`). Without this a broke rule that still passes on
+        # history would be switched back on every night the review ran.
+        dead = stake.is_dead(state)
+        if dead:
+            state.enabled = 0
         state.last_score = round(avg, 4)
         params_note = " · scored tuned params" if params_label == "tuned" else ""
+        stake_note = stake.note(state)
         live_note = live_edge.note(record)
         state.note = (
             f"avg deflated Sharpe {avg:.3f} over {basis}; gate passed {passed}/{tried}{params_note}"
+            + (f" · {stake_note}" if stake_note else "")
             + (f" · {live_note}" if live_note else "")
         )
         report.append({
@@ -236,6 +263,11 @@ def nightly_review() -> dict:
             "enabled": bool(state.enabled),
             "failures": state.consecutive_failures,
             "basis": basis,
+            # The bankroll in R and the patience clock, so a report can say why
+            # a rule with a healthy backtest is off.
+            "stake_r": state.stake_r,
+            "dry_sessions": int(state.dry_sessions or 0),
+            "dead": dead,
             # None until the rule has closed a trade: no record is not a pass.
             "live_record": (
                 {
@@ -288,10 +320,26 @@ def weekly_proposals() -> dict:
         if record["accepted"]:
             state = _state(session, strategy_id)
             state.params_json = json.dumps(record["params"], sort_keys=True)
+            # A dead rule that passes the gate again on the held-out tail is
+            # handed half a bankroll back (`stake.revive`): it comes back smaller
+            # than it started and has to earn the rest, but it does come back —
+            # a proven rule the market merely punished is not thrown away.
+            revived = stake.revive(state)
             state.note = (
                 f"walk-forward accepted ({record['trials']} trials, "
                 f"held-out deflated Sharpe {record['deflated_sharpe']})"
+                + (" · revived with half a bankroll" if revived else "")
             )
+
+        # A rule that doubled its bankroll pays for a challenger of its own
+        # family out of that bankroll: the parameterisation this search scored
+        # second best, funded with `SPAWN_COST_R`, with a record of its own to
+        # build. Basket rules do not spawn — a panel leg is a share of one book,
+        # and a challenger would put the same names on twice.
+        if not spec.get("panel"):
+            funded = stake.fund_challenger(session, strategy_id, record.get("runner_up"))
+            if funded:
+                record["funded_challenger"] = funded
 
     session.commit()
     session.close()
@@ -328,10 +376,15 @@ def _walk_forward_class(strategy_id, combos, closes, benchmark, gate) -> dict:
     test = {s: c[c.index > cutoff] for s, c in closes.items()}
 
     best_params, best_score = None, float("-inf")
+    runner_up, runner_up_score = None, float("-inf")
     for params in combos:
         result = gate.evaluate_class(strategy_id, params, train, benchmark, n_candidates=1)
-        if result.deflated_sharpe > best_score:
-            best_score, best_params = result.deflated_sharpe, params
+        score = result.deflated_sharpe
+        if score > best_score:
+            runner_up, runner_up_score = best_params, best_score
+            best_score, best_params = score, params
+        elif score > runner_up_score:
+            runner_up, runner_up_score = params, score
 
     held_out = gate.evaluate_class(strategy_id, best_params, test, benchmark, n_candidates=len(combos))
     return {
@@ -339,6 +392,10 @@ def _walk_forward_class(strategy_id, combos, closes, benchmark, gate) -> dict:
         "class_size": len(closes),
         "trials": len(combos),
         "params": best_params,
+        # The second-best in-sample combination: what a funded challenger of
+        # this rule trades (`stake.fund_challenger`) so it is not a copy of the
+        # parent's own parameterisation.
+        "runner_up": runner_up,
         "in_sample_deflated_sharpe": round(best_score, 3),
         "accepted": held_out.passed,
         "deflated_sharpe": held_out.deflated_sharpe,
@@ -354,16 +411,22 @@ def _walk_forward_panel(strategy_id, combos, closes, benchmark, gate) -> dict:
     train = {s: c[c.index <= cutoff] for s, c in closes.items()}
     test = {s: c[c.index > cutoff] for s, c in closes.items()}
     best_params, best_score = None, float("-inf")
+    runner_up, runner_up_score = None, float("-inf")
     for params in combos:
         result = gate.evaluate_panel(strategy_id, params, train, benchmark, n_candidates=1)
-        if result.deflated_sharpe > best_score:
-            best_score, best_params = result.deflated_sharpe, params
+        score = result.deflated_sharpe
+        if score > best_score:
+            runner_up, runner_up_score = best_params, best_score
+            best_score, best_params = score, params
+        elif score > runner_up_score:
+            runner_up, runner_up_score = params, score
     held_out = gate.evaluate_panel(strategy_id, best_params, test, benchmark, n_candidates=len(combos))
     return {
         "strategy": strategy_id,
         "basket": sorted(closes),
         "trials": len(combos),
         "params": best_params,
+        "runner_up": runner_up,
         "in_sample_deflated_sharpe": round(best_score, 3),
         "accepted": held_out.passed,
         "deflated_sharpe": held_out.deflated_sharpe,

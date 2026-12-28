@@ -154,3 +154,26 @@ def test_crypto_notional_is_halved() -> None:
     crypto = exit_plan.build(symbol="ETH/USD", price=100.0, nav=1_000_000.0, confidence=1.0)
     assert equity is not None and crypto is not None
     assert crypto.quantity * 100.0 <= 1_000_000.0 * exit_plan.MAX_NOTIONAL_PCT * 0.5 + 1e-6
+
+
+def test_the_rules_own_stake_scales_the_position() -> None:
+    """A rule that has earned its size bets more; one with nothing left bets nothing."""
+    par = exit_plan.build(symbol="KO", price=100.0, nav=1_000_000.0, confidence=0.6)
+    rich = exit_plan.build(
+        symbol="KO", price=100.0, nav=1_000_000.0, confidence=0.6, size_factor=2.0
+    )
+    broke = exit_plan.build(
+        symbol="KO", price=100.0, nav=1_000_000.0, confidence=0.6, size_factor=0.0
+    )
+    assert par is not None and rich is not None
+    assert rich.quantity == pytest.approx(par.quantity * 2.0, rel=1e-3)
+    assert broke is None  # nothing left to stake is not a small bet
+
+
+def test_the_stake_tilt_cannot_outrun_the_per_name_ceiling() -> None:
+    """The cap carries the tilt, as confidence does, so the budget still binds."""
+    plan = exit_plan.build(
+        symbol="KO", price=100.0, nav=1_000_000.0, confidence=1.0, size_factor=2.0
+    )
+    assert plan is not None
+    assert plan.quantity * plan.entry <= 1_000_000.0 * exit_plan.MAX_NOTIONAL_PCT * 2.0 + 1e-6

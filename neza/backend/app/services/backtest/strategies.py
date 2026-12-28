@@ -305,10 +305,25 @@ STRATEGIES: dict[str, dict] = {
 }
 
 
+def base_id(strategy_id: str) -> str:
+    """The registered rule behind a funded challenger (`breakout#2` → `breakout`)."""
+    return str(strategy_id or "").split("#")[0]
+
+
 def get_strategy(strategy_id: str) -> dict:
-    if strategy_id not in STRATEGIES:
-        raise KeyError(f"unknown strategy: {strategy_id}")
-    return STRATEGIES[strategy_id]
+    """The spec for a rule, including a challenger funded by one of them.
+
+    A challenger is the same function under a different name — the name is what
+    carries its own bankroll and its own record — so it resolves to its parent's
+    spec and everything downstream (the gate, the trial ledger, the exit rules)
+    works on it unchanged.
+    """
+    if strategy_id in STRATEGIES:
+        return STRATEGIES[strategy_id]
+    base = base_id(strategy_id)
+    if base != strategy_id and base in STRATEGIES:
+        return STRATEGIES[base]
+    raise KeyError(f"unknown strategy: {strategy_id}")
 
 
 def expand_grid(grid: dict[str, list[float]]) -> tuple[list[str], list[dict]]:

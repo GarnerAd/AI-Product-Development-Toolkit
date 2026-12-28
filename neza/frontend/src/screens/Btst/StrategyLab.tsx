@@ -49,6 +49,20 @@ function liveTitle(record: StrategyLiveRecord | null): string {
   return `${record.verdict}: ${record.round_trips} round trips, mean ${mean}${exitNote}`
 }
 
+/** "6.5R · 2 dry" — what the rule has left to stake, and the patience it has used. */
+function stakeLabel(row: StrategyStatus): string {
+  if (row.stake_r == null) return '—'
+  const left = `${row.stake_r.toFixed(1)}R`
+  if (row.dead) return `${left} · dead`
+  return row.dry_sessions > 0 ? `${left} · ${row.dry_sessions} dry` : left
+}
+
+function stakeTone(row: StrategyStatus): string {
+  if (row.stake_r == null) return 'text-dim'
+  if (row.dead) return 'text-neg'
+  return row.stake_r < 4 ? 'text-warn' : 'text-fg'
+}
+
 /**
  * What the self-improvement loop last decided about each strategy.
  *
@@ -116,7 +130,10 @@ export default function StrategyLab() {
         strategy stays on while the gate approves it on at least one symbol it could trade,
         and is switched off after five nights with none passing. Live is what the rule
         actually realised, in R — a negative record over twenty or more round trips counts a
-        night as a failure even when the gate approves. Weekly walk-forward tunes on the first
+        night as a failure even when the gate approves. Stake is the bankroll: eight R to start,
+        every round trip booked against it, and the stake sets the size of the bet. Spend it and
+        the rule is off until the weekly walk-forward accepts it again; double it and the rule
+        pays for a challenger of its own. Weekly walk-forward tunes on the first
         70% and gates the held-out tail, so accepted params are out-of-sample.
         <button onClick={load} className="btn ml-3 border-live text-live">
           Refresh
@@ -143,6 +160,9 @@ export default function StrategyLab() {
               </th>
               <th className="px-3 py-2 text-right font-medium" title="Round trips the rule actually closed and their mean R, measured against the stop set at entry. The nightly review counts a night as a failure when this record says the rule has stopped paying.">
                 Live
+              </th>
+              <th className="px-3 py-2 text-right font-medium" title="Bankroll in R: eight stop-outs to start, plus or minus every round trip the rule has closed. The stake is also the size — half the bankroll bets half, double bets double. A rule that spends it is switched off until the weekly walk-forward accepts it again; one that doubles it pays for a challenger rule.">
+                Stake
               </th>
               <th className="px-3 py-2 text-left font-medium">Note</th>
               <th className="px-3 py-2 text-left font-medium">Active params</th>
@@ -190,6 +210,9 @@ export default function StrategyLab() {
                   >
                     {liveLabel(r.live_record)}
                   </td>
+                  <td className={`px-3 py-1.5 text-right ${stakeTone(r)}`}>
+                    {stakeLabel(r)}
+                  </td>
                   <td className="px-3 py-1.5 text-[10px] text-dim">{r.note || '—'}</td>
                   <td className="px-3 py-1.5 text-[10px]">
                     {fmtParams(r.active_params)}
@@ -202,7 +225,7 @@ export default function StrategyLab() {
               if (expanded) {
                 out.push(
                   <tr key={`${r.id}-trials`} className="border-b border-edge">
-                    <td colSpan={9} className="px-3 py-2">
+                    <td colSpan={10} className="px-3 py-2">
                       {trialError && <div className="text-[10px] text-neg">{trialError}</div>}
                       {!item && !trialError && (
                         <div className="text-[10px] text-dim">LOADING …</div>

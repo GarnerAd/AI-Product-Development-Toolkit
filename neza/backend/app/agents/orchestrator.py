@@ -42,7 +42,7 @@ from .strategy import StrategyAgent
 from ..services.alerts.notify import notify
 from ..services.control import is_kill_switch_active
 from ..services.exits import record_stop_exits
-from ..services import overrides
+from ..services import overrides, stake
 
 logger = logging.getLogger(__name__)
 
@@ -387,13 +387,26 @@ class Orchestrator:
                     _utc_hm(block.until),
                 )
             passed = kept
+        # What each rule has earned the right to risk this cycle
+        # (`services/stake`): its bankroll in R and the tape's verdict, as one
+        # multiplier. Sizing and ranking both read it, and a rule with nothing
+        # left to stake drops out entirely. A bookkeeping failure leaves the
+        # default size: the bankroll is a reward system, not a kill switch.
+        try:
+            sizing = stake.sizing()
+        except Exception:  # noqa: BLE001
+            logger.warning("could not read the bankrolls; sizing at par", exc_info=True)
+            sizing = {}
+
         if not passed:
             # No single-name idea survived the gate. The multi-symbol strategies
             # get their turn on the same tick: one leg per order, chosen by the
             # orchestrator from the gated basket book.
             legs = self._basket_legs(report)
             if legs:
-                return self._run_basket_leg(legs, portfolio, market, run_id, messages, exits, log, live_book)
+                return self._run_basket_leg(
+                    legs, portfolio, market, run_id, messages, exits, log, live_book, sizing
+                )
             # Logged under STRATEGY, not RISK: RiskAgent never ran.
             log(AgentRole.STRATEGY, self.strategy, "output", {"gate": "no candidate passed the backtest gate"})
             return LoopResult(run_id=run_id, status="rejected", trades_attempted=0, messages=messages, exits=exits)
@@ -401,7 +414,13 @@ class Orchestrator:
         # 4. Decision (resolves conflicts among gated proposals; may veto everything).
         mandate = self._option_mandate()
         decision = self.decision.decide(
-            report, passed, portfolio, prices, market_open=market.market_open, options=mandate
+            report,
+            passed,
+            portfolio,
+            prices,
+            market_open=market.market_open,
+            options=mandate,
+            sizing=sizing,
         )
         log(AgentRole.DECISION, self.decision, "output", {"decision": decision.model_dump() if decision else None})
         if decision is None:
@@ -479,6 +498,7 @@ class Orchestrator:
                 exclude={decision.symbol}
                 | ({decision.option.underlying} if decision.option else set()),
                 options=mandate,
+                sizing=sizing,
             )
             if alternative is not None:
                 log(
@@ -650,6 +670,7 @@ class Orchestrator:
         exits: list,
         log,
         live_book: bool,
+        sizing: dict | None = None,
     ) -> LoopResult:
         """Trade ONE basket leg through the same Risk gate as a single-name entry.
 
@@ -672,6 +693,10 @@ class Orchestrator:
             price = prices.get(candidate.symbol)
             if not price or price <= 0:
                 continue
+            # The same claim on size the single-name path gets: a basket rule
+            # that has doubled its bankroll bets more, one that has spent it
+            # bets nothing.
+            factor = float(((sizing or {}).get(candidate.strategy_id) or {}).get("factor", 1.0))
             candidate_plan = exit_plan.build(
                 symbol=candidate.symbol,
                 price=price,
@@ -681,6 +706,7 @@ class Orchestrator:
                 strategy_id=candidate.strategy_id,
                 max_hold_days=candidate.expected_holding_days,
                 target_weight=candidate.target_weight,
+                size_factor=factor,
             )
             if candidate_plan is None:
                 continue

@@ -12,6 +12,7 @@ import json
 from fastapi import APIRouter, HTTPException, Query
 
 from ...schemas.backtest import BacktestRequest, OptimizationRequest, VolSurfaceResponse
+from ...services import stake
 from ...services.backtest import service, strategies, trials
 from ...services.backtest import volsurface as vs
 
@@ -55,39 +56,61 @@ def strategies_status() -> dict:
         # What each rule actually realised, replayed from the trade log: the
         # half of the verdict the nightly review weighs against the backtest.
         tape = live_edge.scorecard()["strategies"]
-        out = []
-        for key, spec in strategies.STRATEGIES.items():
-            row = rows.get(key)
-            tuned: dict = {}
-            if row is not None and row.params_json:
-                try:
-                    loaded = json.loads(row.params_json)
-                    if isinstance(loaded, dict):
-                        tuned = loaded
-                except ValueError:
-                    tuned = {}
-            out.append(
-                {
-                    **_strategy_payload(key, spec),
-                    "enabled": bool(row.enabled) if row is not None else True,
-                    "reviewed": row is not None,
-                    "last_score": row.last_score if row is not None else None,
-                    "consecutive_failures": (row.consecutive_failures or 0) if row is not None else 0,
-                    "note": (row.note or "") if row is not None else "",
-                    # From the trial ledger, not StrategyState: how many real-bar
-                    # verdicts were ever recorded and the best of them.
-                    "attempts": ledger.get(key, {}).get("attempts", 0),
-                    "best_deflated_sharpe": ledger.get(key, {}).get("best_deflated_sharpe"),
-                    "last_trial_at": ledger.get(key, {}).get("last_trial_at"),
-                    "tuned_params": tuned,
-                    "active_params": {**spec["default_params"], **tuned},
-                    "updated_at": row.updated_at.isoformat() if row is not None and row.updated_at else None,
-                    "live_record": tape.get(key),
-                }
-            )
+        out = [
+            _status_row(key, spec, rows.get(key), ledger, tape)
+            for key, spec in strategies.STRATEGIES.items()
+        ]
+        # A funded challenger (`breakout#2`) is a rule in its own right — a
+        # parent that doubled its bankroll paid for it — so it is listed beside
+        # its parent rather than hidden inside the parent's row.
+        for name, row in sorted(rows.items()):
+            base = strategies.base_id(name)
+            if base == name or base not in strategies.STRATEGIES:
+                continue
+            spec = strategies.STRATEGIES[base]
+            payload = _status_row(base, spec, row, ledger, tape)
+            payload["id"] = name
+            payload["name"] = f"{spec['name']} · challenger {name.split('#', 1)[1]}"
+            out.append(payload)
     finally:
         session.close()
     return {"strategies": out}
+
+
+def _status_row(key: str, spec: dict, row, ledger: dict, tape: dict) -> dict:
+    """One rule's row: the review's verdict, the tune, the tape and the bankroll."""
+    tuned: dict = {}
+    if row is not None and row.params_json:
+        try:
+            loaded = json.loads(row.params_json)
+            if isinstance(loaded, dict):
+                tuned = loaded
+        except ValueError:
+            tuned = {}
+    return {
+        **_strategy_payload(key, spec),
+        "enabled": bool(row.enabled) if row is not None else True,
+        "reviewed": row is not None,
+        "last_score": row.last_score if row is not None else None,
+        "consecutive_failures": (row.consecutive_failures or 0) if row is not None else 0,
+        "note": (row.note or "") if row is not None else "",
+        # From the trial ledger, not StrategyState: how many real-bar verdicts
+        # were ever recorded and the best of them.
+        "attempts": ledger.get(key, {}).get("attempts", 0),
+        "best_deflated_sharpe": ledger.get(key, {}).get("best_deflated_sharpe"),
+        "last_trial_at": ledger.get(key, {}).get("last_trial_at"),
+        "tuned_params": tuned,
+        "active_params": {**spec["default_params"], **tuned},
+        "updated_at": row.updated_at.isoformat() if row is not None and row.updated_at else None,
+        "live_record": tape.get(key),
+        # The bankroll in R (`services/stake`): what the rule has left to stake,
+        # how many sessions it has gone with a shot and no winner, and whether it
+        # is dead — off, with only a weekly walk-forward able to revive it.
+        "stake_r": row.stake_r if row is not None else None,
+        "dry_sessions": int(row.dry_sessions or 0) if row is not None else 0,
+        "dead": stake.is_dead(row) if row is not None else False,
+        "parent": row.parent if row is not None else None,
+    }
 
 
 @router.get("/strategies/live")

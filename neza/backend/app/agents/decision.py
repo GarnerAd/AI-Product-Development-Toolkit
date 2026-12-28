@@ -101,8 +101,18 @@ class DecisionAgent(BaseAgent):
         market_open: bool = True,
         exclude: set[str] | None = None,
         options: OptionMandate | None = None,
+        sizing: dict[str, dict] | None = None,
     ) -> TradeDecision | None:
         exclude = exclude or set()
+
+        # 0. What each rule has earned the right to risk this cycle
+        # (`services/stake`): its bankroll and the tape's verdict as one
+        # multiplier. A rule with nothing left to stake is not ranked last, it
+        # is not in the cycle at all.
+        def factor_for(proposal: StrategyProposal) -> float:
+            return self._sizing(sizing, proposal.strategy_id)[0]
+
+        proposals = [p for p in proposals if factor_for(p) > 0]
 
         # 1. Dedupe: one proposal per symbol (highest confidence wins).
         best: dict[str, StrategyProposal] = {}
@@ -169,10 +179,13 @@ class DecisionAgent(BaseAgent):
         if not candidates:
             return None  # vetoed everything
 
-        # 4. Pick. Confidence ranks the ideas; how an idea is *expressed* is a
-        # separate question, so an option idea is tried in its own lane (4a) and
-        # the share pick is the lane whose winner takes the cycle.
-        ranked = sorted(candidates, key=lambda p: p.confidence, reverse=True)
+        # 4. Pick. Confidence ranks the ideas, weighted by what each rule has
+        # actually earned: a rule whose bankroll doubled and whose tape agrees
+        # outranks a fresh one on the same gate score, and a rule that is losing
+        # its stake has to outscore it to be picked at all. How an idea is
+        # *expressed* is a separate question, so an option idea is tried in its
+        # own lane (4a) and the share pick is the lane whose winner takes the cycle.
+        ranked = sorted(candidates, key=lambda p: p.confidence * factor_for(p), reverse=True)
         pick = ranked[0]
 
         # 4a. Options: when the deployment has armed them and a strategy asked
@@ -186,7 +199,7 @@ class DecisionAgent(BaseAgent):
         lane_idea = next((p for p in ranked if p.instrument == "option"), None)
         if options is not None and market_open and lane_idea is not None:
             expressed = self._option_lane(
-                ranked, prices, portfolio, options, report.news_scores, vetoes
+                ranked, prices, portfolio, options, report.news_scores, vetoes, sizing
             )
             if expressed is not None:
                 return expressed
@@ -209,6 +222,7 @@ class DecisionAgent(BaseAgent):
             return None
 
         news_score = report.news_scores.get(pick.symbol)
+        factor, size_note = self._sizing(sizing, pick.strategy_id)
 
         plan = exit_plan.build(
             symbol=pick.symbol,
@@ -220,18 +234,22 @@ class DecisionAgent(BaseAgent):
             max_hold_days=pick.expected_holding_days,
             news_score=news_score,
             target_weight=pick.target_weight,
+            size_factor=factor,
         )
         if plan is None:
             return None
 
         risk_budget = plan.quantity * plan.risk_per_unit
         veto_note = f" · vetoed {len(vetoes)}" if vetoes else ""
+        # The size is a claim the rule has earned, so the audit trail has to say
+        # where the multiplier came from whenever it is not the ordinary 1.0.
+        size_line = f" · sized {factor:.2f}× ({size_note})" if factor != 1.0 else ""
         rationale = (
             f"{pick.strategy_id} on {pick.symbol} (conf {pick.confidence:.2f}) "
             f"· 1R = {plan.risk_per_unit:.4g} ({plan.atr / price:.1%} of price) "
             f"· risks {risk_budget / portfolio.nav:.2%} of NAV "
             f"· stop {plan.stop:.4g} / target {plan.target:.4g} (2.5R)"
-            f"{veto_note}{option_note}"
+            f"{veto_note}{option_note}{size_line}"
         )
         if news_note.get(pick.symbol):
             rationale = f"{rationale} · {news_note[pick.symbol]}"
@@ -260,6 +278,7 @@ class DecisionAgent(BaseAgent):
         mandate: OptionMandate,
         news_scores: dict[str, float],
         vetoes: list[str],
+        sizing: dict[str, dict] | None = None,
     ) -> TradeDecision | None:
         """The best option expression this cycle can actually buy, or None.
 
@@ -279,7 +298,13 @@ class DecisionAgent(BaseAgent):
             if spot is None or spot <= 0:
                 continue  # no price, no delta, no honest contract
             expressed = self._express_in_options(
-                idea, spot, portfolio, mandate, news_scores.get(idea.symbol), vetoes
+                idea,
+                spot,
+                portfolio,
+                mandate,
+                news_scores.get(idea.symbol),
+                vetoes,
+                self._sizing(sizing, idea.strategy_id)[0],
             )
             if expressed is None:
                 continue
@@ -298,6 +323,20 @@ class DecisionAgent(BaseAgent):
                 )
             return expressed
         return None
+
+    @staticmethod
+    def _sizing(sizing: dict[str, dict] | None, strategy_id: str) -> tuple[float, str]:
+        """The rule's claim on a normal position this cycle, and the words for it.
+
+        No entry means no claim: the normal 1.0, exactly the size the loop took
+        before there were bankrolls.
+        """
+        entry = (sizing or {}).get(strategy_id) or {}
+        try:
+            factor = float(entry.get("factor", 1.0))
+        except (TypeError, ValueError):
+            factor = 1.0
+        return factor, str(entry.get("note") or "")
 
     @staticmethod
     def _option_right(pick: StrategyProposal) -> str:
@@ -320,6 +359,7 @@ class DecisionAgent(BaseAgent):
         mandate: OptionMandate,
         news_score: float | None,
         vetoes: list[str],
+        size_factor: float = 1.0,
     ) -> TradeDecision | None:
         """The option version of a gated idea, or None when none qualifies.
 
@@ -336,6 +376,7 @@ class DecisionAgent(BaseAgent):
             confidence=pick.confidence,
             premium_pct=mandate.premium_pct,
             target_weight=pick.target_weight,
+            size_factor=size_factor,
         )
         if max_cost <= 0:
             return None
@@ -362,6 +403,7 @@ class DecisionAgent(BaseAgent):
             target_weight=pick.target_weight,
             premium_pct=mandate.premium_pct,
             max_contracts=mandate.max_contracts,
+            size_factor=size_factor,
         )
         if plan is None:
             return None

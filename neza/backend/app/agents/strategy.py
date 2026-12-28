@@ -19,6 +19,7 @@ selection by every leg.
 from __future__ import annotations
 
 import json
+import logging
 
 import numpy as np
 
@@ -32,10 +33,13 @@ from ..schemas.agent import (
     StrategyProposal,
     WatchCandidate,
 )
-from ..services import universe
+from ..services import stake, universe
+from ..services.backtest import strategies as registry
 from ..services.backtest.gate import BacktestGate
 from ..services.indicators.technical import autocorrelation
 from .base import BaseAgent
+
+logger = logging.getLogger(__name__)
 
 # (strategy_id, params) candidates per regime family.
 #
@@ -126,6 +130,9 @@ class StrategyAgent(BaseAgent):
 
         A missing row means "never reviewed" — enabled, default params. A DB
         that is unavailable must not block trading decisions either.
+
+        A rule that has spent its bankroll (`services/stake`) is off whatever
+        the switch says: it has nothing left to stake, so it is not asked.
         """
         try:
             from ..db import get_session
@@ -144,11 +151,67 @@ class StrategyAgent(BaseAgent):
                             tuned = loaded
                     except ValueError:
                         pass
-                return bool(row.enabled), tuned
+                return bool(row.enabled) and not stake.is_dead(row), tuned
             finally:
                 session.close()
         except Exception:  # noqa: BLE001 — state is advisory; defaults still apply
             return True, {}
+
+    @staticmethod
+    def _members(family: str) -> list[tuple[str, dict]]:
+        """The rules a family may put up: its own member, plus funded challengers.
+
+        A family declares one registered rule. The only way a second joins it is
+        by being paid for: a rule that doubled its bankroll funds a challenger of
+        its own family (`breakout#2`, see `services.stake.fund_challenger`). The
+        challenger starts from the parent's default parameters and picks its own
+        accepted tune up from `params_json` like every other rule.
+        """
+        members = list(_FAMILIES[family])
+        bases = {strategy_id for strategy_id, _ in members}
+        try:
+            from ..db.models import StrategyState
+
+            session = stake.open_session()
+            if session is None:
+                return members
+            try:
+                names = [row.name for row in session.query(StrategyState).all()]
+            finally:
+                session.close()
+            for name in sorted(names):
+                base, marker, _ = (name or "").partition("#")
+                if not marker or base not in bases:
+                    continue
+                spec = registry.get_strategy(base)
+                members.append((name, dict(spec["default_params"])))
+        except Exception:  # noqa: BLE001 — a family stands without its challengers
+            logger.warning("could not read the funded challengers for %s", family, exc_info=True)
+        return members
+
+    @staticmethod
+    def _bankroll(strategy_id: str) -> float:
+        """What the rule has left to stake, or the starting bankroll if unknown.
+
+        Only used to order a family's members: the better-funded rule is asked
+        first, so the champion defends its place and the challenger is asked only
+        when the champion cannot pass the gate.
+        """
+        try:
+            from ..db.models import StrategyState
+
+            session = stake.open_session()
+            if session is None:
+                return stake.STAKE_START_R
+            try:
+                row = session.get(StrategyState, strategy_id)
+                if row is None or row.stake_r is None:
+                    return stake.STAKE_START_R
+                return float(row.stake_r)
+            finally:
+                session.close()
+        except Exception:  # noqa: BLE001 — ordering is a nicety, not a gate
+            return stake.STAKE_START_R
 
     @staticmethod
     def _instrument(symbol: str, holding_days: int) -> str:
@@ -191,7 +254,7 @@ class StrategyAgent(BaseAgent):
         family = self._family(
             report, universe.returns_series(candidate.symbol).to_numpy(), candidate.symbol
         )
-        candidates = _FAMILIES[family]
+        candidates = self._members(family)
 
         close = universe.real_close_series(candidate.symbol)
         if close is None or len(close) < MIN_BARS:
@@ -212,6 +275,13 @@ class StrategyAgent(BaseAgent):
         if not usable:
             return self._refuse(candidate, candidates, "; ".join(reasons))
 
+        if len(usable) > 1:
+            # Champion first: the family's best-funded rule is asked first, and
+            # a challenger is only put to the gate when the champion fails it —
+            # so the trial count stays honest and the funded rule defends its
+            # place on the same evidence the challenger would be judged on.
+            usable.sort(key=lambda item: self._bankroll(item[0]), reverse=True)
+
         for strategy_id, params in usable:
             result = self.gate.evaluate(
                 strategy_id,
@@ -223,6 +293,10 @@ class StrategyAgent(BaseAgent):
                 source="real",
             )
             if result.passed:
+                # The shot is what the bankroll's patience clock counts: this
+                # rule was asked and cleared the gate, so the session can be
+                # booked against it (`services/stake.settle`).
+                stake.record_shot(strategy_id)
                 confidence = round(min(0.9, 0.4 + 0.1 * result.sharpe), 3)
                 holding_days = _HOLDING_DAYS.get(
                     strategy_id,
@@ -233,7 +307,7 @@ class StrategyAgent(BaseAgent):
                     symbol=candidate.symbol,
                     sector=candidate.sector,
                     side=Side.BUY,
-                    entry_rule=_ENTRY_RULES.get(strategy_id, ""),
+                    entry_rule=_ENTRY_RULES.get(registry.base_id(strategy_id), ""),
                     exit_rule="time stop or 2x ATR trailing",
                     params=params,
                     expected_holding_days=holding_days,
@@ -262,7 +336,7 @@ class StrategyAgent(BaseAgent):
             symbol=candidate.symbol,
             sector=candidate.sector,
             side=Side.BUY,
-            entry_rule=_ENTRY_RULES.get(fallback_id, ""),
+            entry_rule=_ENTRY_RULES.get(registry.base_id(fallback_id), ""),
             exit_rule="time stop or 2x ATR trailing",
             params=fallback_params,
             expected_holding_days=30,
@@ -283,7 +357,6 @@ class StrategyAgent(BaseAgent):
         than quietly turned into longs.
         """
         from ..services import universe as uni
-        from ..services.backtest import strategies as registry
         from ..services.backtest.service import BASKETS
 
         sectors = dict(uni.TRADABLE)
@@ -312,6 +385,7 @@ class StrategyAgent(BaseAgent):
             )
             if not result.passed:
                 continue
+            stake.record_shot(strategy_id)
 
             weights = spec["panel_func"](closes, params)
             if weights.empty:

@@ -178,6 +178,12 @@ class Settings(BaseSettings):
     # the first basket strategy clears the gate on real data.
     basket_enabled: bool = True
 
+    # Selection pressure, as a bankroll in R per rule (`services/stake`): a rule
+    # that loses its stake is switched off, one that doubles it can fund a
+    # challenger, and the stake scales the size of every bet it takes. Off
+    # returns the loop to "approved once, trades forever at the same size".
+    stake_enforce: bool = True
+
     # Options (long calls and puts). On: the loop may express a long idea in a
     # contract, and RiskLimits.options_enabled is on too. The pair is kept as two
     # switches so an account can still be taken out of options from either end —

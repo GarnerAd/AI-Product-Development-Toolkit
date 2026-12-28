@@ -150,3 +150,71 @@ def test_tuned_params_replace_the_defaults(monkeypatch: pytest.MonkeyPatch) -> N
     assert seen["source"] == "real"
     assert seen["symbol"] == "AAPL"
     assert seen["n"] == 1  # one candidate per family, so one trial charged
+
+
+# --- funded challengers: a second rule in a family, paid for by the first ----
+
+
+def test_a_funded_challenger_joins_its_parents_family() -> None:
+    """`breakout#2` is a rule of the crypto family, and it is the same function."""
+    from app.db import get_session, init_db
+    from app.db.models import StrategyState
+    from app.services.backtest import strategies as registry
+
+    init_db("sqlite://")
+    session = get_session()
+    session.add(
+        StrategyState(name="breakout#2", enabled=1, parent="breakout", stake_r=4.0, dry_sessions=0)
+    )
+    session.commit()
+    session.close()
+
+    members = StrategyAgent._members("crypto")
+
+    assert [name for name, _ in members] == ["breakout", "breakout#2"]
+    assert members[1][1] == registry.STRATEGIES["breakout"]["default_params"]
+    assert registry.get_strategy("breakout#2") is registry.STRATEGIES["breakout"]
+    # A family with no funded challenger is what it always was.
+    assert len(StrategyAgent._members("default")) == 1
+
+
+def test_the_better_funded_rule_is_asked_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The champion defends its place: the challenger is only gated if it fails."""
+    from app.agents import strategy as strategy_module
+    from app.db import get_session, init_db
+    from app.db.models import StrategyState
+    from app.services import stake
+
+    init_db("sqlite://")
+    session = get_session()
+    session.add(StrategyState(name="breakout", enabled=1, stake_r=4.0, dry_sessions=0))
+    session.add(
+        StrategyState(name="breakout#2", enabled=1, parent="breakout", stake_r=9.0, dry_sessions=0)
+    )
+    session.commit()
+    session.close()
+
+    series = _real_series()
+    monkeypatch.setattr(strategy_module.universe, "real_close_series", lambda key: series)
+    monkeypatch.setattr(strategy_module.universe, "benchmark_close", lambda *a, **k: series)
+    asked: list[str] = []
+
+    class StubGate:
+        def evaluate(self, strategy_id, params, close, benchmark, n_candidates=1, *, symbol=None, source="real"):
+            asked.append(strategy_id)
+            return _passing_result(source=source)
+
+    proposal = StrategyAgent(gate=StubGate()).propose(_report(), _candidate("BTC/USD"))
+
+    assert proposal.backtest_passed is True
+    # The challenger had the bigger bankroll, so it is the one that was gated —
+    # and the only one: a family that clears the gate charges one trial.
+    assert proposal.strategy_id == "breakout#2"
+    assert asked == ["breakout#2"]
+    assert proposal.entry_rule == "close breaks N-day high"  # the parent's rule, by id
+    # A rule that got a shot is on record as having been given one.
+    session = get_session()
+    row = session.get(StrategyState, "breakout#2")
+    session.close()
+    assert row.last_shot_at is not None
+    assert stake.is_dead(row) is False

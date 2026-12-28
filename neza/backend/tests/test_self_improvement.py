@@ -397,3 +397,111 @@ def test_nightly_review_leaves_a_rule_the_tape_agrees_with_alone(
     assert breakout["failures"] == 0
     assert breakout["enabled"] is True
     assert breakout["live_record"]["verdict"] == "tape agrees"
+
+
+def _row(name: str) -> StrategyState | None:
+    session = get_session()
+    state = session.get(StrategyState, name)
+    session.close()
+    return state
+
+
+def test_nightly_review_keeps_a_broke_rule_off_though_the_gate_approves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """History can still approve a rule that has spent its bankroll; the money cannot.
+
+    The nightly review used to switch a rule back on the moment the gate passed,
+    so a book of rules that had each lost their stake came back every night. A
+    bankrolled rule has to be revived by the weekly walk-forward instead, on bars
+    it never saw.
+    """
+    from datetime import datetime, timezone
+
+    _patch_real_data(monkeypatch)
+    _patch_gate(monkeypatch, score=0.5)
+    _patch_live(monkeypatch, {})
+    nightly_review()  # the review's rows exist
+    nightly_review()  # and their bankrolls are settled
+
+    session = get_session()
+    state = session.get(StrategyState, "breakout")
+    state.stake_r = 0.0
+    state.died_at = datetime.now(timezone.utc)
+    session.commit()
+    session.close()
+
+    report = nightly_review()
+
+    breakout = next(r for r in report["reviewed"] if r["strategy"] == "breakout")
+    assert breakout["passed"] >= 1  # history still approves it
+    assert breakout["enabled"] is False  # the bankroll does not
+    assert breakout["dead"] is True
+    assert "dead" in _row("breakout").note
+
+
+def test_a_doubled_bankroll_buys_a_challenger_from_the_weekly_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The only way a new rule enters the world: a rich rule paying for it."""
+    from app.services import stake
+
+    _patch_real_data(monkeypatch)
+    _patch_gate(monkeypatch, by_params=True, accept_held_out=True)
+    session = get_session()
+    session.add(
+        StrategyState(
+            name="breakout",
+            enabled=1,
+            stake_r=stake.SPAWN_STAKE_R,
+            dry_sessions=0,
+            consecutive_failures=0,
+        )
+    )
+    session.commit()
+    session.close()
+
+    result = weekly_proposals()
+
+    breakout = next(p for p in result["proposals"] if p["strategy"] == "breakout")
+    funded = breakout["funded_challenger"]
+    child = _row("breakout#2")
+    assert funded["strategy"] == "breakout#2"
+    assert child.parent == "breakout"
+    assert child.stake_r == stake.SPAWN_COST_R
+    # The challenger trades the parameterisation the search scored second best,
+    # not the parent's own, and the parent paid for it out of its bankroll.
+    assert child.params_json is not None
+    assert child.params_json != _row("breakout").params_json
+    assert _row("breakout").stake_r == pytest.approx(stake.SPAWN_STAKE_R - stake.SPAWN_COST_R)
+
+
+def test_the_weekly_job_revives_a_dead_rule_that_passes_on_unseen_bars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+
+    from app.services import stake
+
+    _patch_real_data(monkeypatch)
+    _patch_gate(monkeypatch, by_params=True, accept_held_out=True)
+    session = get_session()
+    session.add(
+        StrategyState(
+            name="breakout",
+            enabled=0,
+            stake_r=0.0,
+            dry_sessions=stake.PATIENCE_SESSIONS,
+            died_at=datetime.now(timezone.utc),
+        )
+    )
+    session.commit()
+    session.close()
+
+    weekly_proposals()
+
+    row = _row("breakout")
+    assert row.enabled == 1
+    assert row.stake_r == stake.REVIVE_R  # half a bankroll, not a clean slate
+    assert row.died_at is None
+    assert "revived" in row.note
