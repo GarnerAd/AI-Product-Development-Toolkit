@@ -73,12 +73,13 @@ def test_a_rule_starts_on_eight_r_and_is_alive() -> None:
     assert _state("breakout").enabled == 1
 
 
-def test_the_first_settlement_back_dates_the_bankroll_from_the_record() -> None:
-    """A rule that already lost more than its stake is dead on the night this lands.
+def test_the_first_settlement_hands_out_a_clean_stake_whatever_the_record() -> None:
+    """A rule is funded, not billed: the tape it ran before it had a stake is history.
 
-    Breakout's real record was eight losses at -0.9R and change: eight stop-outs
-    handed to a rule that had already spent twelve is a rule with nothing left to
-    trade, and there is no grandfathering.
+    Breakout's old record was eight losses at -0.9R and change. Charging that to
+    the bankroll it is handed on the night this ships would kill the rule for
+    trades it was never staked for, and take crypto dark until the weekly gate
+    handed it half a bankroll back.
     """
     trips = [
         _trip(-1.0, _T0 - timedelta(days=10)),
@@ -89,21 +90,21 @@ def test_the_first_settlement_back_dates_the_bankroll_from_the_record() -> None:
     out = _settle(trips, _T0)
 
     assert out["breakout"]["seeded"] is True
-    assert out["breakout"]["stake_r"] == pytest.approx(stake.STAKE_START_R - 3.0)
+    assert out["breakout"]["stake_r"] == pytest.approx(stake.STAKE_START_R)
     row = _state("breakout")
-    assert row.stake_at is not None  # the same trips are not booked again
+    assert row.stake_at is not None  # the old trips are never booked against it
 
 
-def test_a_back_dated_bankroll_below_zero_stands_the_rule_down() -> None:
+def test_a_rule_whose_old_record_spent_everything_is_still_handed_a_stake() -> None:
     trips = [_trip(-3.0, _T0 - timedelta(days=day)) for day in (9, 6, 3, 1)]
 
     out = _settle(trips, _T0)
 
-    assert out["breakout"]["stake_r"] == pytest.approx(stake.STAKE_START_R - 12.0)
-    assert out["breakout"]["dead"] is True
+    assert out["breakout"]["stake_r"] == pytest.approx(stake.STAKE_START_R)
+    assert out["breakout"]["dead"] is False
     row = _state("breakout")
-    assert row.enabled == 0
-    assert row.died_at is not None
+    assert row.enabled == 1
+    assert row.died_at is None
 
 
 def test_a_trip_is_booked_once_however_often_settlement_runs() -> None:

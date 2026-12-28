@@ -167,11 +167,12 @@ def settle(session, trips=None, now: datetime | None = None) -> list[dict]:
     agent when one of its proposals cleared the gate) and banked no winning
     trip.
 
-    The first time a rule is seen after this shipped, its bankroll is *seeded*
-    from the whole record it already has: eight stop-outs minus everything the
-    tape says it spent. A rule that already lost more than its bankroll is dead
-    on the night this lands rather than grandfathered in, which is the point —
-    the money is already gone.
+    The first time a rule is seen after this shipped it is *funded*, not billed:
+    it starts on exactly `STAKE_START_R` and the tape it traded before there was
+    a bankroll to lose is not charged to it. The stake is the money the rule is
+    handed from here on — every trip it closes from now is settled against it —
+    so `stake_at` is set to this instant and the older record is never folded in
+    afterwards, however often the settlement runs.
     """
     from ..db.models import StrategyState
     from . import live_edge
@@ -190,8 +191,11 @@ def settle(session, trips=None, now: datetime | None = None) -> list[dict]:
         mine = by_name.get(name, [])
         seeded = row.stake_at is None
         if seeded:
-            scored = [trip["r"] for trip in mine if trip.get("r") is not None]
-            row.stake_r = round(STAKE_START_R + sum(scored), 4)
+            # Handed a bankroll, not billed for one: the record a rule ran before
+            # there was a stake to lose was never sized by it, so charging it now
+            # would kill a rule for trades it was not given the money to take.
+            # `stake_at` is this instant, so those trips are never folded in later.
+            row.stake_r = STAKE_START_R
             row.dry_sessions = 0
         else:
             start = _utc(row.stake_at)
