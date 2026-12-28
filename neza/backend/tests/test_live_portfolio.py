@@ -15,7 +15,7 @@ from app.services.market_data import bars
 
 
 def _book() -> dict:
-    return {
+    book = {
         "account": AccountView(
             equity=889.75,
             cash=653.49,
@@ -50,6 +50,10 @@ def _book() -> dict:
             ),
         ],
     }
+    # Nothing in this book has an exit working, so what is held and what is on
+    # offer are the same two rows.
+    book["owned"] = book["positions"]
+    return book
 
 
 def test_positions_use_the_market_data_symbol(monkeypatch: pytest.MonkeyPatch) -> None:

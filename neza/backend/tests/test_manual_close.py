@@ -110,7 +110,14 @@ def _setup(
     ]
     monkeypatch.setattr(broker_routes, "get_broker", lambda: broker)
     monkeypatch.setattr(
-        broker_book, "snapshot", lambda force=False: {"account": account, "positions": views}
+        broker_book,
+        "snapshot",
+        lambda force=False: {
+            "account": account,
+            "positions": views,
+            # Nothing in a test book has an exit working: held == on offer.
+            "owned": views,
+        },
     )
     monkeypatch.setattr(broker_routes, "_last_price", lambda symbol: 100.0)
     monkeypatch.setattr(broker_routes, "is_kill_switch_active", lambda: kill)
@@ -229,12 +236,15 @@ def test_a_close_is_allowed_while_the_kill_switch_is_on(
     assert broker.get_positions() == []
 
 
-def test_a_dust_residue_has_nothing_to_close(monkeypatch: pytest.MonkeyPatch) -> None:
-    """1e-09 of a sold crypto pair is residue, not a position to send an order for.
+@pytest.mark.parametrize("residue", [1e-09, 9e-09])
+def test_a_dust_residue_has_nothing_to_close(
+    monkeypatch: pytest.MonkeyPatch, residue: float
+) -> None:
+    """A sliver of a sold crypto pair is residue, not a position to send an order for.
 
-    Alpaca truncates qty to eight decimals, so a close of the residue leaves as
-    "0" and is refused 422 "qty must be > 0". A strict `<` counted it as held —
-    on the side of the line that sends the order.
+    Alpaca truncates qty to eight decimals, so a close of anything under 1e-08
+    leaves as "0" and is refused 422 "qty must be > 0". A strict `<` counted it
+    as held — on the side of the line that sends the order.
     """
 
     class _Dust(_CryptoBroker):
@@ -242,7 +252,7 @@ def test_a_dust_residue_has_nothing_to_close(monkeypatch: pytest.MonkeyPatch) ->
             return [
                 BrokerPosition(
                     symbol="DOGEUSD",
-                    quantity=1e-09,
+                    quantity=residue,
                     avg_entry_price=0.05,
                     market_value=0.0,
                     asset_class="crypto",
@@ -256,7 +266,7 @@ def test_a_dust_residue_has_nothing_to_close(monkeypatch: pytest.MonkeyPatch) ->
         broker_routes.close_position(CloseRequest(symbol="DOGE/USD"))
 
     assert excinfo.value.status_code == 404
-    assert broker.orders == [], "an order for 1e-09 would be a 422"
+    assert broker.orders == [], f"an order for {residue:g} would be a 422"
 
 
 def test_a_crypto_position_is_closed_in_the_pair_form(

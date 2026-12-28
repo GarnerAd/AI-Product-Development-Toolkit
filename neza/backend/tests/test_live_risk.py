@@ -37,6 +37,8 @@ def _book(positions: list[PositionView], equity: float = 1000.0) -> dict:
             equity=equity, cash=400.0, buying_power=400.0, mode="paper", broker="alpaca", connected=True
         ),
         "positions": positions,
+        # Nothing in a test book has an exit working: held == on offer.
+        "owned": positions,
     }
 
 

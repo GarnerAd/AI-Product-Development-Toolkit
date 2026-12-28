@@ -123,8 +123,10 @@ def close_position(body: CloseRequest) -> OrderOutcome:
     if held is None or abs(held.quantity) <= protection.DUST_QTY:
         raise HTTPException(status_code=404, detail=f"no open position in {symbol}")
 
+    # `owned`, not `positions`: a position whose earlier close is still working
+    # is off the screen's list but is exactly the one this call is asking about.
     view = next(
-        (p for p in book["positions"] if protection.bare_symbol(p.symbol) == bare), None
+        (p for p in book["owned"] if protection.bare_symbol(p.symbol) == bare), None
     )
     # The venue's own convention for the order: Alpaca reports a crypto
     # position as "DOGEUSD" and takes the order as "DOGE/USD".
@@ -316,7 +318,9 @@ def place_order(body: OrderRequest) -> OrderOutcome:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     account_view = book["account"]
-    held = next((p for p in book["positions"] if p.symbol == symbol), None)
+    # `owned`: the gate that refuses a sell for more than is held has to see a
+    # holding whose exit is resting, or it would happily sell it twice.
+    held = next((p for p in book["owned"] if p.symbol == symbol), None)
     last_price = _last_price(symbol)
 
     report = trade_gate.evaluate(

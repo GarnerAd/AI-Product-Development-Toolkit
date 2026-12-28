@@ -145,7 +145,11 @@ def test_broker_orders_match_fifo_and_open_positions_stay_unrealised(
     positions = [
         PositionView(symbol="AMD", quantity=1, avg_entry_price=100.0, last_price=110.0, market_value=110.0, unrealized_pl=10.0, unrealized_pl_pct=10.0)
     ]
-    monkeypatch.setattr(broker_book, "snapshot", lambda force=False: {"account": None, "positions": positions})
+    monkeypatch.setattr(
+        broker_book,
+        "snapshot",
+        lambda force=False: {"account": None, "positions": positions, "owned": positions},
+    )
     monkeypatch.setattr(broker_book, "order_views", lambda status="all", limit=50: orders)
 
     result = trade_pl.trade_pl("@broker")

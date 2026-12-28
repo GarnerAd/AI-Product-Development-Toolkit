@@ -164,7 +164,9 @@ def live_risk() -> dict:
 
     account = book["account"]
     nav = account.equity or 0.0
-    positions = book["positions"]
+    # `owned`: risk is a property of what the account holds, and a position with
+    # a working exit still carries its risk until the fill.
+    positions = book["owned"]
 
     if not positions or nav <= 0:
         return _empty(nav, "No open positions — there is nothing to measure yet.")

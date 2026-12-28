@@ -42,7 +42,12 @@ def _setup(
     monkeypatch.setattr(
         broker_book,
         "snapshot",
-        lambda force=False: {"account": account or _account(), "positions": positions or []},
+        lambda force=False: {
+            "account": account or _account(),
+            "positions": positions or [],
+            # Nothing in a test book has an exit working: held == on offer.
+            "owned": positions or [],
+        },
     )
     monkeypatch.setattr(broker_routes, "_last_price", lambda symbol: price)
     monkeypatch.setattr(broker_routes, "is_kill_switch_active", lambda: kill)

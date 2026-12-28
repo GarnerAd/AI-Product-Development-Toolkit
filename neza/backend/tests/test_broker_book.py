@@ -104,6 +104,143 @@ def test_order_views_map_broker_orders(monkeypatch: pytest.MonkeyPatch) -> None:
     assert rows[0].source == "fake"
 
 
+def test_dust_and_empty_rows_never_reach_the_book(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sold-out crypto pair leaves 7e-09 behind and the venue calls it a position.
+
+    BTCUSD 7e-09, ETHUSD 0.0 and SOLUSD 9e-09 were all rows of the Positions
+    table. The venue truncates qty to eight decimals, so every one of them
+    cannot be sold — the CLOSE button on those rows answered 502 — and none of
+    them is worth a hundredth of a cent.
+    """
+
+    class _Broker:
+        name = "fake"
+
+        def get_account(self) -> BrokerAccount:
+            return BrokerAccount(cash=100.0, equity=100.0, buying_power=100.0)
+
+        def get_positions(self) -> list[BrokerPosition]:
+            return [
+                BrokerPosition(
+                    symbol="BTCUSD", quantity=7e-09, avg_entry_price=90_000.0,
+                    market_value=0.0, asset_class="crypto",
+                ),
+                BrokerPosition(
+                    symbol="ETHUSD", quantity=0.0, avg_entry_price=3_000.0,
+                    market_value=0.0, asset_class="crypto",
+                ),
+                BrokerPosition(
+                    symbol="SOLUSD", quantity=9e-09, avg_entry_price=150.0,
+                    market_value=0.0, asset_class="crypto",
+                ),
+            ]
+
+        def get_orders(self, status: str = "all", limit: int = 50) -> list[BrokerOrder]:
+            return []
+
+    monkeypatch.setattr(broker_book, "get_broker", lambda: _Broker())
+
+    book = broker_book.snapshot(force=True)
+
+    assert book["positions"] == []
+    assert book["owned"] == [], "dust is not a holding either"
+
+
+def test_a_position_with_a_working_sell_is_off_the_list_but_still_owned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The four equity closes that rested from Friday night until Monday's open.
+
+    Alpaca accepted the sells after hours and held the shares for them, so the
+    positions stayed on the screen for the whole weekend with a CLOSE button on
+    each, and every press was answered 403. The row goes the moment the order
+    covers it; the value stays in `owned` because no cash has moved yet.
+    """
+
+    class _Broker:
+        name = "fake"
+
+        def get_account(self) -> BrokerAccount:
+            return BrokerAccount(cash=1_000.0, equity=1_100.0, buying_power=1_000.0)
+
+        def get_positions(self) -> list[BrokerPosition]:
+            return [
+                BrokerPosition(symbol="AMD", quantity=0.25167, avg_entry_price=250.0, market_value=62.92),
+                BrokerPosition(symbol="KO", quantity=10.0, avg_entry_price=60.0, market_value=600.0),
+            ]
+
+        def get_orders(self, status: str = "all", limit: int = 50) -> list[BrokerOrder]:
+            return [
+                BrokerOrder(
+                    id="o1", symbol="AMD", side="sell", quantity=0.25167, type="market", status="new"
+                ),
+                # A resting take-profit covers nothing: it leaves the downside open.
+                BrokerOrder(
+                    id="o2", symbol="KO", side="sell", quantity=10.0, type="limit", status="new"
+                ),
+            ]
+
+    monkeypatch.setattr(broker_book, "get_broker", lambda: _Broker())
+
+    book = broker_book.snapshot(force=True)
+
+    assert [p.symbol for p in book["positions"]] == ["KO"]
+    assert [p.symbol for p in book["owned"]] == ["AMD", "KO"]
+    assert book["account"].positions_value == pytest.approx(662.92)
+
+
+def test_a_partial_close_leaves_the_position_on_offer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The venue covered to six places what we asked to the eighth: not covered."""
+
+    class _Broker:
+        name = "fake"
+
+        def get_account(self) -> BrokerAccount:
+            return BrokerAccount(cash=1_000.0, equity=1_000.0, buying_power=1_000.0)
+
+        def get_positions(self) -> list[BrokerPosition]:
+            return [
+                BrokerPosition(symbol="AMD", quantity=0.25167, avg_entry_price=250.0, market_value=62.92)
+            ]
+
+        def get_orders(self, status: str = "all", limit: int = 50) -> list[BrokerOrder]:
+            return [
+                BrokerOrder(
+                    id="o1", symbol="AMD", side="sell", quantity=0.15, type="market", status="new"
+                )
+            ]
+
+    monkeypatch.setattr(broker_book, "get_broker", lambda: _Broker())
+
+    book = broker_book.snapshot(force=True)
+
+    assert [p.symbol for p in book["positions"]] == ["AMD"]
+
+
+def test_an_unreadable_order_list_hides_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An order list we could not read is not an exit; the row stays."""
+
+    class _Broker:
+        name = "fake"
+
+        def get_account(self) -> BrokerAccount:
+            return BrokerAccount(cash=1_000.0, equity=1_000.0, buying_power=1_000.0)
+
+        def get_positions(self) -> list[BrokerPosition]:
+            return [
+                BrokerPosition(symbol="AMD", quantity=0.25167, avg_entry_price=250.0, market_value=62.92)
+            ]
+
+        def get_orders(self, status: str = "all", limit: int = 50) -> list[BrokerOrder]:
+            raise RuntimeError("orders endpoint 500")
+
+    monkeypatch.setattr(broker_book, "get_broker", lambda: _Broker())
+
+    book = broker_book.snapshot(force=True)
+
+    assert [p.symbol for p in book["positions"]] == ["AMD"]
+
+
 def test_snapshot_is_cached_until_invalidated(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[int] = []
 

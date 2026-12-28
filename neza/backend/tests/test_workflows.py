@@ -166,6 +166,7 @@ def test_ticket_larger_than_buying_power_is_refused(monkeypatch: pytest.MonkeyPa
                 equity=889.75, cash=653.49, buying_power=653.49, mode="paper", broker="alpaca"
             ),
             "positions": [],
+            "owned": [],
         },
     )
 

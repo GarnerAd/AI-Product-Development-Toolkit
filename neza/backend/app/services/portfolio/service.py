@@ -179,7 +179,9 @@ def live_attribution() -> dict:
     account = book["account"]
     nav = account.equity or 0.0
     holdings = []
-    for position in book["positions"]:
+    # `owned`: the weights describe the account, so a holding whose exit is
+    # resting at the venue still weighs until the cash actually moves.
+    for position in book["owned"]:
         weight = position.market_value / nav if nav else 0.0
         pl_bps = (position.unrealized_pl / nav * 10_000.0) if nav else 0.0
         holdings.append(

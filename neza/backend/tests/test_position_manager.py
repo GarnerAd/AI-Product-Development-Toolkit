@@ -409,11 +409,15 @@ def test_a_resting_take_profit_does_not_hold_the_stop_back() -> None:
 class _DustBroker(_ShutVenueBroker):
     """A book whose only row is the residue a fully sold crypto position leaves."""
 
+    def __init__(self, residue: float = 1e-09) -> None:
+        super().__init__()
+        self.residue = residue
+
     def get_positions(self):
         return [
             BrokerPosition(
                 symbol="XRPUSD",
-                quantity=1e-09,
+                quantity=self.residue,
                 avg_entry_price=2.0,
                 market_value=0.0,
                 asset_class="crypto",
@@ -421,23 +425,25 @@ class _DustBroker(_ShutVenueBroker):
         ]
 
 
-def test_dust_left_by_a_full_sell_is_not_a_position() -> None:
-    """A sold crypto position leaves 1e-09 behind, and the venue calls it nothing.
+@pytest.mark.parametrize("residue", [1e-09, 7e-09, 9e-09])
+def test_dust_left_by_a_full_sell_is_not_a_position(residue: float) -> None:
+    """A sold crypto position leaves a sliver behind, and the venue calls it nothing.
 
-    Alpaca truncates qty to eight decimals, so an order for 1e-09 is sent as
-    "0" and refused 422 "qty must be > 0" — every tick, indefinitely, because a
-    strict `<` let the residue through as held while the plan pruner compared
-    inclusively and had already called the symbol flat. XRP sat in exactly that
-    state after being sold out, warning once a minute.
+    Alpaca truncates qty to eight decimals, so an order for anything under
+    1e-08 is sent as "0" and refused 422 "qty must be > 0" — every tick,
+    indefinitely, because a strict `<` let the residue through as held while the
+    plan pruner compared inclusively and had already called the symbol flat. XRP
+    sat in exactly that state after being sold out, warning once a minute.
     """
-    broker = _DustBroker()
+
+    broker = _DustBroker(residue=residue)
     _save_plan(symbol="XRP/USD")
 
     actions = [PositionManagerAgent(broker=broker).manage(prices={"XRP/USD": ENTRY})
                for _ in range(PRUNE_EMPTY_READS)]
 
     assert actions == [[]] * PRUNE_EMPTY_READS, "dust is nothing to manage"
-    assert broker.arm_attempts == [], "an order for 1e-09 is a 422, not a stop"
+    assert broker.arm_attempts == [], f"an order for {residue:g} is a 422, not a stop"
     assert exit_plan.load("XRP/USD") is None, "and the plan it left is an orphan"
 
 

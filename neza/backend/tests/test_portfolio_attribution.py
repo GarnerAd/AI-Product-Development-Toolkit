@@ -10,7 +10,7 @@ from app.services.portfolio import service
 
 
 def _book() -> dict:
-    return {
+    book = {
         "account": AccountView(
             equity=1000.0,
             cash=400.0,
@@ -43,6 +43,10 @@ def _book() -> dict:
             ),
         ],
     }
+    # Nothing in this book has an exit working, so what is held and what is on
+    # offer are the same two rows.
+    book["owned"] = book["positions"]
+    return book
 
 
 def test_attribution_uses_the_real_book(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -74,6 +78,7 @@ def test_crypto_lands_in_its_own_sleeve(monkeypatch: pytest.MonkeyPatch) -> None
 def test_empty_book_reports_no_holdings(monkeypatch: pytest.MonkeyPatch) -> None:
     book = _book()
     book["positions"] = []
+    book["owned"] = []
     monkeypatch.setattr(broker_book, "snapshot", lambda force=False: book)
 
     out = service.live_attribution()

@@ -20,12 +20,14 @@ from ..brokers.base import Broker, BrokerUnavailable
 logger = logging.getLogger(__name__)
 
 # Below this a quantity is residue, not a position. A fully sold crypto position
-# can leave exactly 1e-09 behind, and Alpaca's qty field truncates to eight
-# decimals, so an order for it is sent as "0" and answered 422 "qty must be > 0".
-# It is small enough to be nothing and, on a strict `<`, large enough to look
-# held: every caller compares against this one value, inclusively, so no two of
-# them disagree about whether dust exists.
-DUST_QTY = 1e-9
+# leaves a sliver behind — 1e-09, 7e-09, 9e-09 were all sitting in one book — and
+# Alpaca's qty field truncates to eight decimals, so an order for any of them is
+# sent as "0" and answered 422 "qty must be > 0". Dust cannot be sold at any
+# price, holds no value (a hundredth of a cent of BTC), and yet it showed as a
+# row of the book whose CLOSE button answered 502 while the position manager
+# armed a stop against it every cycle. Everything compares against this one
+# value, inclusively, so no two callers disagree about whether dust exists.
+DUST_QTY = 1e-8
 
 # Alpaca supports `stop` for some asset classes and `stop_limit` for crypto;
 # both are protective legs we may have placed.
@@ -53,6 +55,30 @@ def position_is_closed(broker: Broker, symbol: str) -> bool:
     )
 
 
+def working_close_coverages(broker: Broker) -> dict[str, float] | None:
+    """Bare symbol → quantity of *market* sells working, from one order read.
+
+    The batch form of `working_close_coverage`, for a caller that is already
+    holding the whole book: the broker book asks this about every position it is
+    about to show, and one REST call per row would be one too many. None means
+    the venue could not be asked, which is not the same as "nothing is working".
+    """
+    try:
+        orders = broker.get_orders(status="open", limit=200)
+    except BrokerUnavailable:
+        return None
+    except Exception:  # noqa: BLE001 — an unreadable book is not a known exit
+        logger.warning("could not list open orders while looking for a working close", exc_info=True)
+        return None
+    cover: dict[str, float] = {}
+    for order in orders:
+        if order.type != "market" or order.side != "sell":
+            continue
+        bare = bare_symbol(order.symbol)
+        cover[bare] = cover.get(bare, 0.0) + float(getattr(order, "quantity", 0.0) or 0.0)
+    return cover
+
+
 def working_close_coverage(broker: Broker, symbol: str) -> float | None:
     """Quantity of *market* closing orders working for `symbol`; None if unknown.
 
@@ -68,19 +94,10 @@ def working_close_coverage(broker: Broker, symbol: str) -> float | None:
     once a minute for an hour and a half after the operator closed them while
     the market was shut.
     """
-    try:
-        orders = broker.get_orders(status="open", limit=200)
-    except BrokerUnavailable:
+    cover = working_close_coverages(broker)
+    if cover is None:
         return None
-    except Exception:  # noqa: BLE001 — an unreadable book is not a known exit
-        logger.warning("could not list open orders while looking for a working close", exc_info=True)
-        return None
-    bare = bare_symbol(symbol)
-    return sum(
-        float(getattr(order, "quantity", 0.0) or 0.0)
-        for order in orders
-        if bare_symbol(order.symbol) == bare and order.type == "market" and order.side == "sell"
-    )
+    return cover.get(bare_symbol(symbol), 0.0)
 
 
 def _cancel_matching(broker: Broker, symbol: str, types: set[str], *, side: str | None = None) -> int:

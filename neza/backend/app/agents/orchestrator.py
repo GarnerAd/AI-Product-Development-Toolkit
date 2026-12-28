@@ -200,7 +200,10 @@ def live_portfolio() -> PortfolioSnapshot:
                 # goes through `position_notional`, which applies the ×100.
                 price=p.last_price,
             )
-            for p in book["positions"]
+            # `owned`, not `positions`: a holding whose exit is already working
+            # is off the screen's list but the money is still in it until the
+            # fill, and the risk gate must size against what is actually held.
+            for p in book["owned"]
         ],
         daily_pnl=account.day_pl or 0.0,
         drawdown=drawdown,

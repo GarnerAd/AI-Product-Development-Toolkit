@@ -305,7 +305,9 @@ def broker_trade_pl() -> dict:
 
     fills = _fills_from_orders(orders)
     closed, leftover = fifo_closed(fills)
-    open_rows = _open_from_positions(book["positions"], leftover)
+    # `owned`: a trade whose exit is working is still open — the sell has not
+    # filled, so the FIFO lots it is closing are still the account's.
+    open_rows = _open_from_positions(book["owned"], leftover)
     return {
         "key": BROKER_KEY,
         "source": "broker",

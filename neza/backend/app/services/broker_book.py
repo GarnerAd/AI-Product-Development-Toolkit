@@ -9,6 +9,17 @@ Caching matters here: `get_positions` and `get_orders` are REST calls, and the
 browser asks for this data on every WebSocket tick. Snapshots are reused for a
 couple of seconds, and `invalidate()` is called after anything that changes the
 book (an order, a fill).
+
+Two rows the venue still reports are *not* positions on offer, and the screen
+must not make the operator press a button against either of them:
+
+* **dust** — a fully sold crypto position leaves a billionth behind, and a
+  quantity the venue's eight decimals cannot even quote is not a holding.
+* **a position with a working exit** — press CLOSE with the US market shut and
+  the sell is accepted and rests until the open, hours later. The shares are
+  spoken for and the position is gone as far as the operator is concerned, so
+  it leaves the list the moment the order covers it, while its value stays in
+  the account figures until the fill actually moves the cash.
 """
 from __future__ import annotations
 
@@ -20,11 +31,16 @@ from ..brokers.base import BrokerUnavailable, get_broker
 from ..schemas.agent import CONTRACT_MULTIPLIER, is_option_symbol
 from ..schemas.broker import AccountView, OrderView, PositionView
 from .market_data.alpaca_stream import get_live_quote_cache
+from .protection import DUST_QTY, bare_symbol, working_close_coverages
 
 logger = logging.getLogger(__name__)
 
 SNAPSHOT_TTL = 2.0
 ORDERS_TTL = 5.0
+# The same tolerance the manager and the close route use: a quantity truncated
+# to the venue's precision leaves a few billionths short of the whole, which is
+# not a position still partly unsold.
+CLOSE_COVERED_TOLERANCE = 1e-4
 
 _lock = threading.Lock()
 _snapshot: tuple[float, dict] | None = None
@@ -44,10 +60,18 @@ def _build_snapshot() -> dict:
     account = broker.get_account()
     positions = broker.get_positions()
     quotes = get_live_quote_cache().snapshot()
+    # Market sells already working at the venue: the operator's close, or an
+    # exit the loop sent. One order read for the whole book; an unreadable order
+    # list is not an exit, so every position stays on offer.
+    closing = working_close_coverages(broker) or {}
 
-    views: list[PositionView] = []
+    # Everything the account still owns, for the account's own figures.
+    owned: list[PositionView] = []
+    # What the screen shows as a position on offer. It differs from `owned` only
+    # for a holding whose exit is already working at the venue.
+    shown: list[PositionView] = []
     for pos in positions:
-        if not pos.quantity:
+        if abs(pos.quantity) <= DUST_QTY:
             continue
         # The venue quotes a contract per share but values the position in
         # dollars: 100 shares' worth per contract. Every per-contract figure
@@ -69,32 +93,38 @@ def _build_snapshot() -> dict:
         market_value = last_price * pos.quantity * multiplier
         cost_basis = pos.avg_entry_price * abs(pos.quantity) * multiplier
         unrealized_pl = (last_price - pos.avg_entry_price) * pos.quantity * multiplier
-        views.append(
-            PositionView(
-                symbol=pos.symbol,
-                quantity=round(pos.quantity, 6),
-                avg_entry_price=round(pos.avg_entry_price, 4),
-                last_price=round(last_price, 4),
-                market_value=round(market_value, 2),
-                unrealized_pl=round(unrealized_pl, 2),
-                unrealized_pl_pct=round(unrealized_pl / cost_basis * 100.0, 2) if cost_basis else 0.0,
-                day_change_pct=round(quote.change_pct, 3) if quote is not None else None,
-                price_source=source,
-                asset_class=pos.asset_class,
-            )
+        view = PositionView(
+            symbol=pos.symbol,
+            quantity=round(pos.quantity, 6),
+            avg_entry_price=round(pos.avg_entry_price, 4),
+            last_price=round(last_price, 4),
+            market_value=round(market_value, 2),
+            unrealized_pl=round(unrealized_pl, 2),
+            unrealized_pl_pct=round(unrealized_pl / cost_basis * 100.0, 2) if cost_basis else 0.0,
+            day_change_pct=round(quote.change_pct, 3) if quote is not None else None,
+            price_source=source,
+            asset_class=pos.asset_class,
         )
+        owned.append(view)
+        covered = closing.get(bare_symbol(pos.symbol), 0.0)
+        if covered < abs(pos.quantity) * (1.0 - CLOSE_COVERED_TOLERANCE):
+            # Nothing working against it, or only part of it: still a position.
+            # Anything the market sell does cover is already sold as far as the
+            # operator is concerned, and a row with a CLOSE button on it invites
+            # the second press that the venue answers 403.
+            shown.append(view)
 
-    positions_value = round(sum(v.market_value for v in views), 2)
+    positions_value = round(sum(v.market_value for v in owned), 2)
 
     # Only present a marked figure as the account equity when every position
     # has a live print; otherwise pass the broker's number through unchanged.
-    if views and all(v.price_source == "live" for v in views):
+    if owned and all(v.price_source == "live" for v in owned):
         equity = account.cash + positions_value
         source = "mtm"
     else:
         equity = account.equity
         source = "broker"
-        if not views:
+        if not owned:
             positions_value = 0.0
 
     day_pl = None
@@ -119,11 +149,16 @@ def _build_snapshot() -> dict:
         source=source,
         as_of=time.time(),
     )
-    return {"account": account_view, "positions": views}
+    return {"account": account_view, "positions": shown, "owned": owned}
 
 
 def snapshot(force: bool = False) -> dict:
-    """Return ``{"account": AccountView, "positions": [PositionView]}``.
+    """Return ``{"account": AccountView, "positions": [PositionView], "owned": [...]}``.
+
+    `positions` is what is *on offer* — the rows a CLOSE button belongs on —
+    which leaves out dust and anything a working market sell already covers.
+    `owned` is every holding the account still has value in, so the account
+    figures and the risk gate's exposure stay exact while an exit rests.
 
     Raises `BrokerUnavailable` when the broker cannot answer, so callers can
     distinguish "no book" from "empty book".

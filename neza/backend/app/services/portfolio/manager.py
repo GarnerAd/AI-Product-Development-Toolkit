@@ -281,7 +281,8 @@ def broker_overview() -> dict:
     except BrokerUnavailable:
         return {"key": BROKER_KEY, "name": _broker_display_name(), "source": "broker", "empty": True, "error": "broker unavailable"}
     account = book["account"]
-    holdings = _normalize(book["positions"])
+    # `owned`: the portfolio is the account's, not the close-button's list.
+    holdings = _normalize(book["owned"])
     nav = float(account.equity or 0.0)
     cash = float(account.cash or 0.0)
     analysis = _analyze(holdings, nav, cash)
