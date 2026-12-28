@@ -17,12 +17,25 @@ import httpx
 import pandas as pd
 
 from ...config import get_settings
+from ...schemas.agent import is_option_symbol
 from .cache import TTLCache
 
 logger = logging.getLogger(__name__)
 
 STOCKS_BARS_URL = "https://data.alpaca.markets/v2/stocks/bars"
 CRYPTO_BARS_URL = "https://data.alpaca.markets/v1beta3/crypto/us/bars"
+# Option contracts are not equities: an OCC symbol in a `/v2/stocks/bars` request
+# is a 400 for the whole call, which used to discard every other holding's
+# history with it. They have their own endpoint (and a much shorter history).
+OPTIONS_BARS_URL = "https://data.alpaca.markets/v1beta1/options/bars"
+
+# Statuses that mean "this request was malformed" — in practice one symbol the
+# venue cannot parse — rather than "the provider is down or the key is wrong".
+# Only these are worth narrowing to the offending symbol.
+SYMBOL_ERROR_STATUS = frozenset({400, 422})
+# After this many consecutive per-symbol rejections it is not one bad symbol
+# but the request itself (a dead feed, a revoked entitlement), so stop.
+MAX_ISOLATION_FAILURES = 6
 
 BARS_TTL = 1800.0      # half an hour is plenty for daily bars
 # ~3.4 trading years of calendar days: a 126-day cross-sectional lookback plus
@@ -99,27 +112,76 @@ def _pages(client: httpx.Client, url: str, params: dict) -> dict[str, list]:
     return rows
 
 
+def _isolate(
+    client: httpx.Client, url: str, symbols: list[str], params: dict
+) -> dict[str, list]:
+    """Re-request each symbol on its own after a batch was rejected.
+
+    One symbol the endpoint cannot parse rejects the whole call, and the merged
+    answer used to be thrown away with it: a single option contract in a list of
+    equities left every holding without a price history. Narrowing a 400 to the
+    symbol that caused it keeps the rest of the batch.
+    """
+    rows: dict[str, list] = {}
+    rejected: list[str] = []
+    for symbol in symbols:
+        try:
+            rows.update(_pages(client, url, {**params, "symbols": symbol}))
+        except httpx.HTTPStatusError:
+            rejected.append(symbol)
+            if len(rejected) >= MAX_ISOLATION_FAILURES:
+                # Not one bad ticker: the request itself is wrong. Let the caller
+                # see the failure (it falls back to the other feed, or to nothing).
+                raise
+    if rejected:
+        logger.warning(
+            "bars rejected for %s — kept %d of %d symbols",
+            ", ".join(rejected),
+            len(rows),
+            len(symbols),
+        )
+    return rows
+
+
+def _batch(
+    client: httpx.Client, url: str, symbols: list[str], params: dict, feed: str = ""
+) -> dict[str, list]:
+    """One batched bars request, narrowed per symbol if the venue rejects it."""
+    base = {**params, "symbols": ",".join(symbols)}
+    if feed:
+        base["feed"] = feed
+    try:
+        return _pages(client, url, base)
+    except httpx.HTTPStatusError as exc:
+        if len(symbols) == 1 or exc.response.status_code not in SYMBOL_ERROR_STATUS:
+            raise
+        logger.warning(
+            "bars batch of %d symbols rejected (HTTP %s); retrying one at a time",
+            len(symbols),
+            exc.response.status_code,
+        )
+        return _isolate(client, url, symbols, {**params, **({"feed": feed} if feed else {})})
+
+
 def _fetch(symbols: list[str], days: int) -> dict[str, pd.DataFrame]:
     settings = get_settings()
     if not settings.alpaca_api_key.strip():
         return {}
 
     start = (dt.date.today() - dt.timedelta(days=days)).isoformat()
-    equities = [s for s in symbols if "/" not in s]
+    # Options first: an OCC symbol has no "/" and is not an equity, so it has to
+    # be taken out of the equity list before that request is built.
+    options = [s for s in symbols if is_option_symbol(s)]
+    equities = [s for s in symbols if "/" not in s and not is_option_symbol(s)]
     crypto = [s for s in symbols if "/" in s]
     out: dict[str, pd.DataFrame] = {}
 
     with httpx.Client(timeout=25.0, headers=_headers()) as client:
         if equities:
-            params = {
-                "symbols": ",".join(equities),
-                "timeframe": "1Day",
-                "start": start,
-                "limit": PAGE_LIMIT,
-            }
+            params = {"timeframe": "1Day", "start": start, "limit": PAGE_LIMIT}
             feed = settings.alpaca_bars_feed
             try:
-                rows = _pages(client, STOCKS_BARS_URL, {**params, "feed": feed})
+                rows = _batch(client, STOCKS_BARS_URL, equities, params, feed)
             except httpx.HTTPStatusError:
                 fallback = settings.alpaca_market_data_feed
                 if feed == fallback:
@@ -130,8 +192,26 @@ def _fetch(symbols: list[str], days: int) -> dict[str, pd.DataFrame]:
                     feed,
                     fallback,
                 )
-                rows = _pages(client, STOCKS_BARS_URL, {**params, "feed": fallback})
+                rows = _batch(client, STOCKS_BARS_URL, equities, params, fallback)
             out.update(_to_frame(rows))
+        if options:
+            # The options feed has no consolidated/indicative choice to fall back
+            # on, and its history is short (a new contract has weeks of bars), so
+            # nothing here can feed VaR — only the name and the mark. A failure
+            # here must never cost the equity history that is already in hand.
+            try:
+                rows = _batch(
+                    client,
+                    OPTIONS_BARS_URL,
+                    options,
+                    {"timeframe": "1Day", "start": start, "limit": PAGE_LIMIT},
+                )
+            except Exception as exc:  # noqa: BLE001 — options are the optional leg
+                logger.warning(
+                    "options bars unavailable for %s: %s", ", ".join(options), exc
+                )
+            else:
+                out.update(_to_frame(rows))
         if crypto:
             rows = _pages(
                 client,

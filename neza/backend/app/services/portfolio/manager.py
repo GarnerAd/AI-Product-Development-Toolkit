@@ -20,6 +20,7 @@ import pandas as pd
 
 from ..market_data.bars import bar_symbol, daily_closes
 from ..universe import TRADABLE
+from . import coverage
 from .var import portfolio_returns, var_methods
 
 BENCHMARK = "SPY"
@@ -53,15 +54,32 @@ def _analyze(holdings: list[dict], nav: float, cash: float) -> dict:
 
     closes = daily_closes([h["symbol"] for h in holdings] + [BENCHMARK])
     usable = [h for h in holdings if h["symbol"] in closes and len(closes[h["symbol"]]) >= MIN_OBS]
+    # A holding without enough history (a newly listed option, most often) is
+    # not measured — say so, with its weight, rather than letting the book read
+    # as fully covered.
+    left_out = coverage.excluded(
+        [(h["symbol"], h["market_value"]) for h in holdings], closes, nav, MIN_OBS
+    )
     if not usable or not closes.get(BENCHMARK) is not None:
-        return {"empty": True, "note": "No usable price history for the held symbols."}
+        note = "No usable price history for the held symbols."
+        detail = coverage.excluded_note(left_out)
+        return {
+            "empty": True,
+            "note": f"{note} {detail}".strip(),
+            "excluded": left_out,
+        }
 
     frame = pd.DataFrame({h["symbol"]: closes[h["symbol"]] for h in usable})
     frame[BENCHMARK] = closes[BENCHMARK]
     returns = frame.dropna().pct_change().dropna()
     nobs = len(returns)
     if nobs < MIN_OBS:
-        return {"empty": True, "note": f"Only {nobs} aligned observations — too few."}
+        detail = coverage.excluded_note(left_out)
+        return {
+            "empty": True,
+            "note": f"Only {nobs} aligned observations — too few. {detail}".strip(),
+            "excluded": left_out,
+        }
 
     symbols = [h["symbol"] for h in usable]
     weights = np.array([h["market_value"] / nav for h in usable])
@@ -106,6 +124,8 @@ def _analyze(holdings: list[dict], nav: float, cash: float) -> dict:
     return {
         "empty": False,
         "observations": nobs,
+        "note": coverage.excluded_note(left_out) or None,
+        "excluded": left_out,
         "vol_std": round(ann_std, 4),
         "vol_ewma": round(ann_ewma, 4),
         "beta": round(beta, 3) if beta is not None else None,
@@ -257,6 +277,7 @@ def _assemble(key: str, name: str, source: str, account, holdings: list[dict], n
             for h in holdings
         ],
         "observations": analysis.get("observations"),
+        "excluded": analysis.get("excluded", []),
     }
 
 

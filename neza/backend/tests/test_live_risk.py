@@ -218,6 +218,57 @@ def test_risk_contribution_is_reported_for_the_live_book(
     assert all(row["ann_vol"] > 0 for row in shares.values())
 
 
+OCC = "SLV270108C00039000"
+
+
+def test_a_holding_with_too_little_history_is_named_not_dropped(
+    monkeypatch: pytest.MonkeyPatch, closes: dict[str, pd.Series]
+) -> None:
+    """A contract three weeks from listing has 22 bars: too few for a VaR
+    sample, but it is 13% of the book and the note must say so."""
+    series = {**closes, OCC: _series(9, n=22)}
+    monkeypatch.setattr(
+        live_risk, "daily_closes", lambda symbols, days=None: {s: series[s] for s in symbols if s in series}
+    )
+    monkeypatch.setattr(
+        broker_book,
+        "snapshot",
+        lambda force=False: _book(
+            [_position("AMD", 120.0, "us_equity"), _position(OCC, 130.0, "us_option")]
+        ),
+    )
+
+    out = live_risk.live_risk()
+
+    # The option is not in the measured sample...
+    assert OCC not in out["betas"]
+    assert all(row["symbol"] != OCC for row in out["risk_contribution"])
+    assert out["observations"] > 50
+    # ...but it is accounted for, by name and by weight.
+    assert [row["symbol"] for row in out["excluded"]] == [OCC]
+    assert out["excluded"][0]["pct_of_nav"] == pytest.approx(0.13)
+    assert f"{OCC} (13% of NAV — only 22 daily bars, 40 needed)" in out["note"]
+
+
+def test_nothing_measurable_still_names_what_was_left_out(
+    monkeypatch: pytest.MonkeyPatch, closes: dict[str, pd.Series]
+) -> None:
+    series = {**closes, OCC: _series(9, n=22)}
+    monkeypatch.setattr(
+        live_risk, "daily_closes", lambda symbols, days=None: {s: series[s] for s in symbols if s in series}
+    )
+    monkeypatch.setattr(
+        broker_book, "snapshot", lambda force=False: _book([_position(OCC, 130.0, "us_option")])
+    )
+
+    out = live_risk.live_risk()
+
+    assert out["var"] is None
+    assert "No usable price history for the held symbols." in out["note"]
+    assert f"{OCC} (13% of NAV" in out["note"]
+    assert [row["symbol"] for row in out["excluded"]] == [OCC]
+
+
 def test_broker_down_falls_back_to_demo(monkeypatch: pytest.MonkeyPatch) -> None:
     def _boom(force: bool = False):
         raise BrokerUnavailable("down")

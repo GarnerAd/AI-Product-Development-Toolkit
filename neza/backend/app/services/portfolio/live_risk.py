@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 
 from ..market_data.bars import bar_symbol as _bar_symbol, daily_closes
+from . import coverage
 from . import stress as stress_mod
 from .var import kupiec, portfolio_returns, var_methods
 
@@ -146,6 +147,7 @@ def _empty(nav: float, note: str, **extra) -> dict:
         "risk_contribution": [],
         "observations": 0,
         "note": note,
+        "excluded": [],
         **extra,
     }
 
@@ -178,8 +180,19 @@ def live_risk() -> dict:
         for symbol, position in pairs
         if symbol in closes and len(closes[symbol]) >= MIN_OBSERVATIONS
     ]
+    # An option contract three weeks from listing has a couple of dozen bars:
+    # too few for a VaR sample, but it still carries weight in the book. Name it
+    # in the note with that weight instead of letting it disappear.
+    left_out = coverage.excluded(
+        [(symbol, position.market_value) for symbol, position in pairs],
+        closes,
+        nav,
+        MIN_OBSERVATIONS,
+    )
     if not usable:
-        return _empty(nav, "No usable price history for the held symbols.")
+        note = "No usable price history for the held symbols."
+        detail = coverage.excluded_note(left_out)
+        return _empty(nav, f"{note} {detail}".strip(), excluded=left_out)
 
     frame = pd.DataFrame({symbol: closes[symbol] for symbol, _ in usable})
     if BENCHMARK in closes:
@@ -189,10 +202,12 @@ def live_risk() -> dict:
     returns = frame.dropna().pct_change().dropna()
     observations = len(returns)
     if observations < MIN_OBSERVATIONS:
+        detail = coverage.excluded_note(left_out)
         return _empty(
             nav,
-            f"Only {observations} aligned observations — too few for a stable estimate.",
+            f"Only {observations} aligned observations — too few for a stable estimate. {detail}".strip(),
             observations=observations,
+            excluded=left_out,
         )
 
     symbols = [symbol for symbol, _ in usable]
@@ -219,11 +234,13 @@ def live_risk() -> dict:
         "stress": stress_rows,
         "risk_contribution": _risk_contributions(portfolio, weights),
         "observations": observations,
+        "excluded": left_out,
         "note": (
             f"Estimated from {observations} days of real closes that all {len(symbols)} "
             "symbols held share with SPY. Crash losses take the market's equity shock "
             "and scale it by each holding's crisis beta; the bonds, gold and oil these "
             "scenarios also shock are not held, so those legs do nothing here."
+            + (f" {coverage.excluded_note(left_out)}" if left_out else "")
         ),
         "method": (
             f"VaR, betas and the Kupiec test use the {observations} sessions on which "
