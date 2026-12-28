@@ -397,6 +397,8 @@ export interface StrategyInfo {
   asset_class: 'equity' | 'crypto' | 'any'
   /** Whether the strategy agent may propose this strategy for live trading. */
   live: boolean
+  /** Research-only: backtestable, never proposed, skipped by the nightly review. */
+  research: boolean
   /** Multi-symbol strategy: trades a basket, not one symbol. */
   panel: boolean
   symbol?: string | null
@@ -481,6 +483,88 @@ export interface VolSurfaceResponse {
   tenors_days: number[]
   moneyness: number[]
   surface: number[][]
+}
+
+/** One row of the research-only qlib ranking, best score first. */
+export interface QlibRankRow {
+  symbol: string
+  score: number
+  percentile: number
+}
+
+/** Mean IC, its spread, the ratio, the hit rate and a t-statistic. */
+export interface QlibIcSummary {
+  mean: number | null
+  std: number | null
+  icir: number | null
+  hit_rate: number | null
+  t_stat: number | null
+  n_dates: number
+}
+
+/** Growth-of-one curve and the summary behind it. */
+export interface QlibCurveStats {
+  mean_period: number
+  sharpe: number | null
+  hit_rate: number
+  periods: number
+  curve: number[]
+}
+
+/** Everything one qlib run wrote. Research only — nothing here trades. */
+export interface QlibModelResult {
+  generated_at: string
+  disclaimer: string
+  provenance: {
+    qlib: string
+    lightgbm: string
+    model: string
+    horizon_days: number
+    train_days: number
+    retrain_every: number
+    folds: number
+    features: number
+    symbols: number
+    rows: number
+    sessions: number
+    history_start: string
+    history_end: string
+    oos_start: string
+    oos_end: string
+    oos_dates: number
+  }
+  rank_ic: QlibIcSummary
+  ic_by_horizon: (QlibIcSummary & { horizon: number })[]
+  deciles: { bucket: number; mean_fwd: number }[]
+  long_short: QlibCurveStats
+  top_k: {
+    k: number
+    mean_period: number | null
+    universe_mean_period: number | null
+    sharpe: number | null
+    periods: number
+    curve: number[]
+    universe_curve: number[]
+    benchmark: string
+    benchmark_curve: number[]
+  }
+  importance: { name: string; share: number }[]
+  ranking: QlibRankRow[]
+  ranking_date: string
+  panel?: { symbols: number; sessions: number; skipped: string[]; csv: string }
+  /** The out-of-sample scores the backtest's `qlib_rank` strategy reads. */
+  predictions?: { csv: string | null; rows: number; dates: number }
+}
+
+/** `ready` is "there is a stored result"; `available` is "it can train now". */
+export interface QlibModelResponse {
+  ready: boolean
+  available: boolean
+  enabled: boolean
+  install: string | null
+  note: string
+  universe: number
+  result: QlibModelResult | null
 }
 
 export interface PortfolioSummary {

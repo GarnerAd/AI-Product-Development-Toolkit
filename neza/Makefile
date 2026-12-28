@@ -1,4 +1,4 @@
-.PHONY: install backend frontend app dev serve stop status test preflight token token-rotate supervise supervisor-status unsupervise
+.PHONY: install backend frontend app dev serve stop status test preflight token token-rotate supervise supervisor-status unsupervise qlib-venv
 
 PY ?= python3.11
 
@@ -11,6 +11,17 @@ install:
 # IPv4 that Vite's proxy (http://127.0.0.1:8000) and a phone on the LAN use.
 backend:
 	@cd backend && .venv/bin/uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+# Build the virtualenv Microsoft qlib trains in. Deliberately separate from
+# backend/.venv: qlib drags in jupyter, mlflow, gym and cvxpy versions that
+# fight the API's pins, so the API never imports it — it shells out to
+# scripts/qlib_model.py with this interpreter (`app/services/qlib_model`).
+# Only the research-only Model tab needs it; nothing it ranks is ever traded.
+qlib-venv:
+	@$(PY) -m venv backend/.venv-qlib
+	@backend/.venv-qlib/bin/python -m pip install --quiet --upgrade pip setuptools wheel setuptools_scm
+	@backend/.venv-qlib/bin/python -m pip install --quiet "pyqlib==0.9.7" lightgbm
+	@backend/.venv-qlib/bin/python -c "import qlib, lightgbm; print('qlib', qlib.__version__, '· lightgbm', lightgbm.__version__)"
 
 # Run the Vite dev server on :5173
 frontend:

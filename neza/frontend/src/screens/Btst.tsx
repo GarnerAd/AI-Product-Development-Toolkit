@@ -10,11 +10,12 @@ import type {
 import EquityChart from '../components/EquityChart'
 import AntiOverfit from './Btst/AntiOverfit'
 import MetricCards from './Btst/MetricCards'
+import QlibModel from './Btst/QlibModel'
 import StrategyLab from './Btst/StrategyLab'
 import Sweep from './Btst/Sweep'
 import VolSurface from './Btst/VolSurface'
 
-type Tab = 'report' | 'sweep' | 'vol' | 'overfit' | 'lab'
+type Tab = 'report' | 'sweep' | 'vol' | 'overfit' | 'lab' | 'model'
 
 const TAB_LABELS: Record<Tab, string> = {
   report: 'Report',
@@ -22,6 +23,7 @@ const TAB_LABELS: Record<Tab, string> = {
   vol: 'Vol Surface',
   overfit: 'Anti-overfit',
   lab: 'Strategy Lab',
+  model: 'Model',
 }
 
 function StatsTable({ m }: { m: BacktestMetrics }) {
@@ -195,6 +197,14 @@ export default function Btst() {
             />
           </label>
         )}
+        {selected?.research && (
+          <span
+            className="border border-warn px-2 py-1 font-mono text-[10px] text-warn"
+            title="Research only: the scores are refreshed by hand on the Model tab and the nightly review never scores this rule. It is not proposable — the strategy agent only reads live rules."
+          >
+            RESEARCH ONLY
+          </span>
+        )}
         <button
           onClick={() => run(strategy)}
           className={`btn ${loading ? 'text-dim' : 'border-live text-live'}`}
@@ -272,6 +282,8 @@ export default function Btst() {
         {tab === 'overfit' && <AntiOverfit m={result?.metrics ?? null} opt={opt} />}
 
         {tab === 'lab' && <StrategyLab />}
+
+        {tab === 'model' && <QlibModel />}
       </div>
     </div>
   )

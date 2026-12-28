@@ -178,6 +178,24 @@ class Settings(BaseSettings):
     # the first basket strategy clears the gate on real data.
     basket_enabled: bool = True
 
+    # --- qlib research model --------------------------------------------
+    # Microsoft qlib runs from its own virtualenv (`make qlib-venv` builds
+    # backend/.venv-qlib): its dependency list — mlflow, jupyter, cvxpy — would
+    # otherwise fight the versions the API is pinned to. The API never imports
+    # qlib; it runs a script in that interpreter as a subprocess. With no venv
+    # the Model endpoint answers `ready: false` with the command to run, rather
+    # than the API failing to boot.
+    qlib_enabled: bool = True
+    qlib_python: str = ""            # default: backend/.venv-qlib/bin/python
+    qlib_cache_dir: str = ""         # default: backend/.cache/qlib
+    qlib_horizon_days: int = 5       # label: forward return over this many sessions
+    # A cross-section thinner than this is not a panel: eight names is already
+    # the floor below which a rank correlation is a coin toss.
+    qlib_min_names: int = 8
+    qlib_train_days: int = 252       # walk-forward training window, sessions
+    qlib_retrain_every: int = 21     # sessions between refits
+    qlib_timeout_seconds: float = 600.0
+
     # Selection pressure, as a bankroll in R per rule (`services/stake`): a rule
     # that loses its stake is switched off, one that doubles it can fund a
     # challenger, and the stake scales the size of every bet it takes. Off

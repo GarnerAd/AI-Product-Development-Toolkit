@@ -30,5 +30,13 @@ apscheduler==3.10.4
 # onnxruntime==1.20.1
 # tokenizers==0.21.0
 
+# Optional, and NOT installed here on purpose — Microsoft qlib (the research-only
+# Model tab) needs jupyter, mlflow, gym and cvxpy versions that fight the pins
+# above, so it gets its own virtualenv: `make qlib-venv` builds
+# backend/.venv-qlib and the API shells out to scripts/qlib_model.py with it.
+# Nothing in app/ imports qlib, and nothing it ranks ever trades:
+# pyqlib==0.9.7
+# lightgbm==4.7.0
+
 # Dev / test:
 pytest==8.3.4

@@ -20,6 +20,7 @@ import type {
   PlaceOrderOutcome,
   PlaceOrderRequest,
   PortfolioOverview,
+  QlibModelResponse,
   PortfolioListItem,
   PortfolioManagerOverview,
   TradePnlResult,
@@ -166,6 +167,10 @@ export const api = {
     get<VolSurfaceResponse>(
       `/api/backtest/vol-surface?symbol=${encodeURIComponent(symbol)}&days=${days ?? 756}`,
     ),
+  /** Last qlib model run. Never trains — `ready: false` until one is asked for. */
+  qlibModel: () => get<QlibModelResponse>('/api/backtest/qlib'),
+  /** Train the qlib model now. Minutes, synchronous, research only. */
+  runQlibModel: () => post<QlibModelResponse>('/api/backtest/qlib/run', {}),
 
   portfolio: () => get<PortfolioOverview>('/api/portfolio/overview'),
   portfolioAttribution: () => get<LiveAttribution>('/api/portfolio/attribution'),

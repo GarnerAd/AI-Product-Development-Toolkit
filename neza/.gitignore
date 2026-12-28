@@ -28,6 +28,11 @@ backend/.cache/finbert-onnx/
 backend/.cache/research_stale.json
 backend/.cache/world_economy.json
 
+# qlib's separate virtualenv and its per-run artifacts (bin store, panel CSV,
+# latest.json) — reproducible from `make qlib-venv` and a refit, never committed
+backend/.venv-qlib/
+backend/.cache/qlib/
+
 # node
 node_modules/
 frontend/dist/

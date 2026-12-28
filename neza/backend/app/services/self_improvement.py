@@ -157,7 +157,9 @@ def nightly_review() -> dict:
 
     report = []
     for strategy_id, spec in registry.STRATEGIES.items():
-        if strategy_id == "buy_hold":
+        if strategy_id == "buy_hold" or spec.get("research"):
+            # The baseline is the reference, and a research rule's signal is a
+            # file someone refreshes by hand: neither has a nightly verdict.
             continue
 
         if spec.get("panel"):
@@ -293,7 +295,10 @@ def weekly_proposals() -> dict:
     proposals: list[dict] = []
     for strategy_id, spec in registry.STRATEGIES.items():
         grid = spec.get("grid") or {}
-        if not grid:
+        # A research rule is not tuned by the loop: its scores are a file a
+        # person refreshes, and a walk-forward accepted tonight would be a
+        # walk-forward over a ranking the loop did not build.
+        if not grid or spec.get("research"):
             continue
         _, combos = registry.expand_grid(grid)
         if spec.get("panel"):

@@ -15,6 +15,7 @@ from ...schemas.backtest import BacktestRequest, OptimizationRequest, VolSurface
 from ...services import stake
 from ...services.backtest import service, strategies, trials
 from ...services.backtest import volsurface as vs
+from ...services.qlib_model import service as qlib_model_service
 
 router = APIRouter()
 
@@ -28,6 +29,9 @@ def _strategy_payload(key: str, spec: dict) -> dict:
         "grid": spec["grid"],
         "asset_class": spec.get("asset_class", "equity"),
         "live": bool(spec.get("live")),
+        # Research rules read a signal a person refreshes (the qlib scores):
+        # backtestable, never proposed, and not reviewed by the nightly loop.
+        "research": bool(spec.get("research")),
         "panel": bool(spec.get("panel")),
         "symbol": spec.get("symbol"),
     }
@@ -136,6 +140,10 @@ def run(req: BacktestRequest) -> dict:
         return service.run_backtest(req.strategy, req.params, req.symbol, req.days)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except qlib_model_service.NoPredictions as exc:
+        # A missing signal is an input the screen can supply, not a bad request:
+        # 422 with the one instruction that fixes it (refit on the Model tab).
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/optimize")
@@ -144,6 +152,8 @@ def optimize(req: OptimizationRequest) -> dict:
         return service.run_optimization(req.strategy, req.symbol, req.days)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except qlib_model_service.NoPredictions as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/vol-surface", response_model=VolSurfaceResponse)
@@ -154,3 +164,25 @@ def vol_surface(symbol: str = Query("SPY"), days: int = Query(504)) -> dict:
         "source": source,
         **vs.vol_surface(ohlcv["close"].to_numpy()),
     }
+
+
+@router.get("/qlib")
+def qlib_model() -> dict:
+    """The last qlib model result, or why there is none. Never trains on a GET."""
+    return qlib_model_service.status()
+
+
+@router.post("/qlib/run")
+def qlib_model_run() -> dict:
+    """Train the model now. Minutes, synchronous, touches no order.
+
+    503 when qlib is not installed (the detail carries the install command), 422
+    when too few names carry enough real bars to rank a cross-section.
+    """
+    try:
+        qlib_model_service.run()
+    except qlib_model_service.QlibUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except qlib_model_service.PanelTooThin as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return qlib_model_service.status()

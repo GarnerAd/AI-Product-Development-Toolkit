@@ -265,7 +265,12 @@ def test_weekly_walk_forward_gates_only_the_held_out_tail(monkeypatch: pytest.Mo
 
     result = weekly_proposals()
 
-    gated = [s for s, spec in registry.STRATEGIES.items() if spec.get("grid")]
+    # A research rule is not swept: its signal is a file a person refreshes, so
+    # the loop would only be tuning over someone else's fit.
+    gated = [
+        s for s, spec in registry.STRATEGIES.items()
+        if spec.get("grid") and not spec.get("research")
+    ]
     assert len(result["proposals"]) == len(gated)
     assert all("accepted" in p for p in result["proposals"])
 

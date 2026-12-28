@@ -190,7 +190,13 @@ export default function StrategyLab() {
                     {r.panel ? `${r.asset_class} panel` : r.asset_class}
                   </td>
                   <td className="px-3 py-1.5 text-[10px] text-dim">
-                    {r.live && r.enabled ? 'PROPOSABLE' : r.live ? 'SWITCHED OFF' : 'BACKTEST ONLY'}
+                    {r.research
+                      ? 'RESEARCH'
+                      : r.live && r.enabled
+                        ? 'PROPOSABLE'
+                        : r.live
+                          ? 'SWITCHED OFF'
+                          : 'BACKTEST ONLY'}
                   </td>
                   <td className="px-3 py-1.5 text-right">
                     {r.last_score == null ? '—' : r.last_score.toFixed(2)}

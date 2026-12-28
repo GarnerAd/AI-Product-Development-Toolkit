@@ -213,6 +213,47 @@ def pairs_statarb(closes: dict[str, pd.Series], params: dict) -> pd.DataFrame:
     return targets
 
 
+def qlib_rank(closes: dict[str, pd.Series], params: dict) -> pd.DataFrame:
+    """Hold the qlib model's highest-scoring names, equal weight.
+
+    Research only, and the only strategy here that reads something other than
+    prices: the model's walk-forward scores (`qlib_model.service.predictions`),
+    where a session's score came from a fit that never saw that session. Two
+    conventions keep the book honest against the label the model was trained on:
+
+    * The label measures the return from the *next* close, so the score from
+      session t is acted on at t+1's close — one session later, never same-bar.
+    * A name is only bought when the score is positive (`min_score`): a model
+      that expects a fall is not a reason to be long, which is the same rule
+      `xsec_momentum` applies to absolute momentum.
+
+    Sessions before the first out-of-sample fold have no score, so the book
+    stays in cash there; between rebalances the previous targets carry forward.
+    """
+    from ..qlib_model import service as qlib_model
+
+    rebalance = max(1, int(params.get("rebalance_days", 5)))
+    top_k = max(1, int(params.get("top_k", 5)))
+    min_score = float(params.get("min_score", 0.0))
+
+    scores = qlib_model.predictions()
+    frame = pd.DataFrame({s: pd.Series(c, dtype=float) for s, c in closes.items()}).sort_index()
+    # One session's lag: the score dated t is acted on at t+1's close, which is
+    # where the model's label starts measuring from.
+    scored = scores.reindex(index=frame.index, columns=frame.columns).shift(1)
+    targets = pd.DataFrame(np.nan, index=frame.index, columns=frame.columns)
+    for i in range(0, len(frame), rebalance):
+        raw = scored.iloc[i].dropna()
+        if raw.empty:
+            continue  # no score yet for this session: still in cash, nothing to say
+        targets.iloc[i] = 0.0  # a rebalance replaces the whole book, cash included
+        winners = raw[raw > min_score].nlargest(top_k)
+        if winners.empty:
+            continue  # every score below the floor: sit the period out
+        targets.loc[frame.index[i], winners.index] = 1.0 / len(winners)
+    return targets.ffill().fillna(0.0)
+
+
 # `asset_class` scopes the nightly review (an equity rule is not scored on a
 # crypto series it was never meant for); `live` marks the families the strategy
 # agent may actually propose — references and baselines are BTST-only.
@@ -300,6 +341,21 @@ STRATEGIES: dict[str, dict] = {
         "grid": {"window": [40, 60, 90], "entry": [1.5, 2.0, 2.5]},
         "asset_class": "equity",
         "live": True,
+        "panel": True,
+    },
+    # `research` keeps a rule out of the nightly review and the weekly sweep: its
+    # signal is a file a person refreshes by hand, so a verdict recorded against
+    # it tonight would be a verdict on yesterday's model. It is backtestable —
+    # that is the point of it — but never proposable.
+    "qlib_rank": {
+        "name": "qlib Model Rank (research)",
+        "description": "Hold the qlib model's top-scoring names from its walk-forward scores.",
+        "panel_func": qlib_rank,
+        "default_params": {"top_k": 5, "rebalance_days": 5, "min_score": 0.0},
+        "grid": {"top_k": [3, 5, 10], "rebalance_days": [5, 21]},
+        "asset_class": "equity",
+        "live": False,
+        "research": True,
         "panel": True,
     },
 }
