@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../lib/api'
 import { fmtNum, fmtPct, signOf, type Sign } from '../lib/format'
 import { cv } from '../lib/theme'
-import type { AllocationSlice, BacktestResponse, BrokerPositionView, ExitPlanView, OperatorBlock, PortfolioListItem, PortfolioManagerOverview, PortfolioTransactionView, TaxLotView, LiveAttribution, LiveRisk, TickerChip, TradePnlResult } from '../lib/types'
+import type { AllocationSlice, BacktestResponse, BrokerPositionView, ExitPlanView, OperatorBlock, PortfolioListItem, PortfolioManagerOverview, PortfolioTransactionView, SessionCountdown, TaxLotView, LiveAttribution, LiveRisk, TickerChip, TradePnlResult } from '../lib/types'
 import EquityChart from '../components/EquityChart'
 import PositionChart from './Port/PositionChart'
 import RealAttribution from './Port/RealAttribution'
@@ -86,6 +86,24 @@ export default function Port({ livePositions, chips }: { livePositions?: BrokerP
   const [closing, setClosing] = useState<string | null>(null)
   const [closeNote, setCloseNote] = useState<string | null>(null)
   const [closeError, setCloseError] = useState<string | null>(null)
+  // "3 markets closed" is a count with no way in: the per-market clock that
+  // produced it lives on another endpoint and the note about what the numbers
+  // leave out was only a hover title, which never opens on a tap. The Details
+  // toggle fetches the clocks once and shows both in a readable strip.
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [clocks, setClocks] = useState<SessionCountdown[] | null>(null)
+  const [clocksBusy, setClocksBusy] = useState(false)
+
+  const toggleDetails = () => {
+    const next = !detailsOpen
+    setDetailsOpen(next)
+    if (!next || clocksBusy) return
+    setClocksBusy(true)
+    api.sessionCountdowns()
+      .then((r) => setClocks(r.countdowns))
+      .catch(() => setClocks(null))
+      .finally(() => setClocksBusy(false))
+  }
 
   const backtestBook = () => {
     setBt(null)
@@ -348,7 +366,27 @@ export default function Port({ livePositions, chips }: { livePositions?: BrokerP
         <div className="flex items-center gap-3 border-b border-edge px-3 py-1 font-mono text-[10px] text-dim">
           <span className="text-pos">{feeds.feeds_open} market feed{feeds.feeds_open === 1 ? '' : 's'}</span>
           <span>{feeds.markets_closed} market{feeds.markets_closed === 1 ? '' : 's'} closed</span>
-          <span className="cursor-help underline decoration-dotted" title={data?.note ?? ''}>Details</span>
+          <button
+            onClick={toggleDetails}
+            className="underline decoration-dotted hover:text-fg"
+            title="Which markets are open, when the rest reopen, and what the risk numbers leave out"
+          >
+            Details {detailsOpen ? '▾' : '▸'}
+          </button>
+        </div>
+      )}
+      {detailsOpen && (
+        <div className="border-b border-edge px-3 py-1 font-mono text-[10px] text-dim">
+          {data?.note && <div className="pb-1 text-warn">{data.note}</div>}
+          {clocksBusy && <div>reading market clocks…</div>}
+          {!clocksBusy && clocks === null && <div>market clocks unavailable right now.</div>}
+          {clocks?.map((c) => (
+            <div key={c.market} className="flex gap-2">
+              <span className="w-24 text-fg">{c.label}</span>
+              <span className={c.is_open ? 'text-pos' : ''}>{c.is_open ? 'open' : 'closed'}</span>
+              <span>{c.text}</span>
+            </div>
+          ))}
         </div>
       )}
       {breaches.length > 0 && (
