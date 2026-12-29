@@ -1,1 +1,0 @@
-"""LLM integration (reasoning/summaries only — never order logic)."""

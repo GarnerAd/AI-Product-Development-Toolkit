@@ -1,1 +1,0 @@
-"""Neza backend application package."""

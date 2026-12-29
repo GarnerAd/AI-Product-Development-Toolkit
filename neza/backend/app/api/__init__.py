@@ -1,1 +1,0 @@
-"""API layer: routers, WebSocket streaming, and dependency injection."""

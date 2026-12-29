@@ -1,1 +1,0 @@
-"""Alert notifiers (email SMTP + Telegram), no-op when unconfigured."""
